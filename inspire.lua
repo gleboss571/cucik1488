@@ -1,15 +1,13 @@
 --[[
-    Inspire Auto Refresh v3.0 + Star Shower FIFO + Auto Stats + Toggle Bind
-    - Freeze lock держит ТОЛЬКО X и Z (Y остаётся под гравитацией) -> персонаж всегда стоит на самом поле.
+    Inspire Auto Refresh v3.1 + Star Shower FIFO + Auto Stats + Toggle Bind
+    - Freeze lock держит ТОЛЬКО X и Z (Y остаётся под гравитацией) -> персонаж всегда стоит на поле.
     - Star Shower (WarningDisk, Size.X < 10):
         * ждёт SHOWER_EXTEND_AT (1.8с) по FIFO;
-        * после ТП стоит на X/Z диска, пока НЕ выполнятся оба условия:
-          1) пришёл новый Apply баффа Inspire (gotBuff)
-          2) пропал тот WarningDisk (diskGone)
-          (аварийный потолок SHOWER_MAX_HOLD = 3.0с, если диск не дал Inspire).
-    - Стены для Token Link:
-        * блокируются при buffRemaining > 0.5с ИЛИ inspireCount >= 2;
-        * если баффа нет (<= 0.5с) и на поле только 1 Inspire (или 0) — Token Link НЕ блокируется.
+        * после ТП отпускает МГНОВЕННО, как только gotBuff OR diskGone (без 3-секундного зависания);
+        * аварийный потолок SHOWER_MAX_HOLD = 0.8с.
+    - ServerBuffEvent считает любой не-"Remove" action для "Inspire" (Apply/Update/Refresh).
+    - Стены для Token Link: блокируются при buffRemaining > 0.5с ИЛИ inspireCount >= 2;
+      при отсутствии баффа и <= 1 Inspire — Token Link НЕ блокируется.
     - Token Link при окончании баффа (<= 0.5с) лутается ТОЛЬКО при inspireCount == 1.
     - Бинд вкл/выкл: F6 (сменить: InspireShower.SetBind("G")).
     - Авто-детект AM / DGL + Raycast isDuped + прерывание DUPED ради диска.
@@ -68,7 +66,7 @@ local TOKEN_PICKED_GRACE = 0.3
 local SHOWER_ENABLED = true
 local SHOWER_MAX_SIZE_X = 10.0           -- как в atlasbss_anyplace.lua (n.Size.X < 10)
 local SHOWER_EXTEND_AT = 1.8             -- ждать 1.8с перед ТП на диск
-local SHOWER_MAX_HOLD = 3.0              -- аварийный потолок (обычно отпускает по gotBuff + diskGone)
+local SHOWER_MAX_HOLD = 0.8              -- аварийный потолок (обычно отпускает сразу по gotBuff or diskGone)
 local SHOWER_MAX_AGE = 4.0               -- запас в очереди от пинга
 local SHOWER_EMERGENCY_BUFF_REM = 0.6
 local SHOWER_VS_INSPIRE_THRESHOLD = 2.0
@@ -115,7 +113,7 @@ local multiInspireHoldUntil = 0
 local multiInspireTargetPart = nil
 local multiInspireMode = false
 
--- Общий Heartbeat XZ lock (для Duped Inspire и Star Shower; Y не трогаем!)
+-- Общий Heartbeat XZ lock (для Duped Inspire и Star Shower; Y свободен!)
 local holdUntil = 0
 local holdStartedAt = 0
 local holdPart = nil
@@ -206,7 +204,6 @@ local function buildExcludeList(extraPart)
 	return exclude
 end
 
--- Координаты X, Z цели с текущей Y персонажа (если на другом уровне > 12 стадов — Raycast на землю)
 local function getTargetPos(targetPos, extraExclude)
 	local root = getRoot()
 	if root and math.abs(targetPos.Y - root.Position.Y) <= 12 then
@@ -399,7 +396,6 @@ local function freezeCharacter(lockPosition, label)
 		if not freezeActive or not freezeLockPos then return end
 		local r = getRoot()
 		if r then
-			-- Фиксируем ТОЛЬКО X и Z, а Y остаётся гравитации -> ноги ровно на земле поля!
 			r.CFrame = CFrame.new(freezeLockPos.X, r.Position.Y, freezeLockPos.Z) * r.CFrame.Rotation
 			local vel = r.AssemblyLinearVelocity
 			r.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
@@ -530,8 +526,6 @@ local function shouldWallToken(data, buffRemaining, inspireCount)
 	if data.kind == "Inspire" then
 		return buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD
 	elseif data.kind == "Token Link" then
-		-- Token Link блокируется при активном баффе (>0.5с) ИЛИ если на поле >= 2 Inspire.
-		-- Если баффа нет (<=0.5с) и на поле только 1 Inspire (или 0) — НЕ блокируется!
 		return (buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD) or (inspireCount >= 2)
 	end
 	return false
@@ -699,33 +693,34 @@ for _, obj in ipairs(Workspace:GetDescendants()) do
 end
 
 -- ============================================================
--- INSPIRE BUFF
+-- INSPIRE BUFF (ловим любой action ~= "Remove": Apply/Update/Refresh)
 -- ============================================================
 
 table.insert(conns, ServerBuffEvent.OnClientEvent:Connect(function(action, buffName, arg3, arg4, ...)
 	if buffName ~= "Inspire" then return end
-	if action == "Apply" then
-		local startTime = tonumber(arg3)
-		local duration = tonumber(arg4)
-		if not startTime or not duration then
-			local args = { ... }
-			for _, value in ipairs(args) do
-				if type(value) == "table" then
-					if not startTime then startTime = tonumber(value.Start) end
-					if not duration then duration = tonumber(value.Dur) end
-				end
-			end
-		end
-		if startTime and duration then
-			inspireBuffEnd = startTime + duration
-			inspireBuffActive = true
-			inspireApplyCount += 1
-			log(string.format("INSPIRE APPLY #%d | dur=%.2fs | rem=%.2fs", inspireApplyCount, duration, math.max(0, inspireBuffEnd - getServerNow())))
-		end
-	elseif action == "Remove" then
+	if action == "Remove" then
 		inspireBuffEnd = 0
 		inspireBuffActive = false
 		log("INSPIRE REMOVE")
+		return
+	end
+
+	local startTime = tonumber(arg3)
+	local duration = tonumber(arg4)
+	if not startTime or not duration then
+		local args = { ... }
+		for _, value in ipairs(args) do
+			if type(value) == "table" then
+				if not startTime then startTime = tonumber(value.Start) end
+				if not duration then duration = tonumber(value.Dur) end
+			end
+		end
+	end
+	if startTime and duration then
+		inspireBuffEnd = startTime + duration
+		inspireBuffActive = true
+		inspireApplyCount += 1
+		log(string.format("INSPIRE %s #%d | dur=%.2fs | rem=%.2fs", tostring(action), inspireApplyCount, duration, math.max(0, inspireBuffEnd - getServerNow())))
 	end
 end))
 
@@ -916,14 +911,14 @@ local function teleportToShower(entry, reason, buffRemaining)
 	showerApplySeq = inspireApplyCount
 	lastTeleport = now
 
-	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | XZ=(%.1f,%.1f) | buff=%.2fs | wait=BUFF+GONE",
+	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | XZ=(%.1f,%.1f) | buff=%.2fs",
 		entry.seq, tostring(reason), age, targetPos.X, targetPos.Z, buffRemaining))
 
 	return true
 end
 
 -- ============================================================
--- DECISION (Inspire vs Star Shower FIFO + gotBuff & diskGone)
+-- DECISION (Inspire vs Star Shower FIFO + instant gotBuff or diskGone)
 -- ============================================================
 
 local function makeDecision()
@@ -938,13 +933,13 @@ local function makeDecision()
 	local bestInspireRem = bestInspire and getRemaining(bestInspire) or 0
 
 	if holdUntil > 0 then
-		-- 1) Star Shower: ждём ОБА условия — сначала начислился бафф Inspire, потом пропал WarningDisk
+		-- 1) Star Shower: отпускаем МГНОВЕННО, как только gotBuff OR diskGone (или потолок 0.8с)
 		if freezeLabel:sub(1, 7) == "SHOWER#" then
 			local gotBuff = inspireApplyCount > showerApplySeq
 			local diskGone = (not holdPart or not holdPart.Parent or not holdPart:IsDescendantOf(Workspace))
 			local timedOut = now >= holdUntil
 
-			if (gotBuff and diskGone) or timedOut then
+			if gotBuff or diskGone or timedOut then
 				local label = freezeLabel
 				local held = now - holdStartedAt
 				unfreezeCharacter()
@@ -1015,7 +1010,7 @@ local function makeDecision()
 		return nil, nil, "NO_ACTIVE_INSPIRE_BUFF"
 	end
 
-	-- 2) Самый старый диск дошёл до 1.8с — забираем и ждём gotBuff + diskGone
+	-- 2) Самый старый диск дошёл до 1.8с — забираем (отпустит мгновенно по gotBuff or diskGone)
 	if oldestShower and (now - oldestShower.spawnTime) >= SHOWER_EXTEND_AT then
 		return "shower", oldestShower, "SHOWER_FIFO_AT_1.8S"
 	end
@@ -1226,7 +1221,7 @@ getgenv().InspireShower = {
 }
 
 print("========================================")
-print(string.format("[InspireShower] v3.0 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
-print("[InspireShower] Lock: XZ only (Y free on field) | Shower wait: gotBuff + diskGone")
-print("[InspireShower] TokenLink wall: ONLY when buff>0.5s or inspires>=2")
+print(string.format("[InspireShower] v3.1 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
+print(string.format("[InspireShower] Shower release: gotBuff OR diskGone (max=%.1fs)", SHOWER_MAX_HOLD))
+print("[InspireShower] Lock: XZ only (Y free on field) | TokenLink wall: buff>0.5s or inspires>=2")
 print("========================================")
