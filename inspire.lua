@@ -1,13 +1,14 @@
 --[[
-    Inspire Auto Refresh v2.6 + Star Shower FIFO + Auto Stats + Toggle Bind
-    - Бинд вкл/выкл: TOGGLE_KEY (по умолчанию F6), можно менять на лету: InspireShower.SetBind("G")
+    Inspire Auto Refresh v2.7 + Star Shower FIFO + Auto Stats + Toggle Bind
+    - Star Shower (WarningDisk, Size.X ≈ 8.0):
+        * ждёт ровно SHOWER_EXTEND_AT (1.8с) по FIFO;
+        * после ТП стоит на диске ДО ТЕХ ПОР, пока WarningDisk не пропадёт (not Parent);
+        * аварийный потолок удержания — SHOWER_MAX_HOLD (3.0с), чтобы не зависнуть навечно.
+    - Бинд вкл/выкл: TOGGLE_KEY (по умолчанию F6), смена на лету: InspireShower.SetBind("G")
     - Авто-детект AbilityTokenLifespan._ (AM) и Digital Bee Lvl (DGL) из RetrievePlayerStats.
-    - Умный isDuped через Raycast вниз от токена (не зависит от высоты/прыжков игрока).
-    - Прерывание DUPED_INSPIRE ради появившегося Star Shower диска, если дюпу жить > 7с и хватает баффа
-      (токен не теряется: teleported сбрасывается в false, чтобы вернуться к нему после диска).
-    - Динамический FIFO-учёт пачки дисков: последний диск в пачке берётся на 1.7с, предыдущие — раньше.
-    - Полный Heartbeat (без DECISION_INTERVAL), TELEPORT_COOLDOWN = 0.
-    - Детект собранного токена по подъёму вверх (>= 0.15с после grace-окна 0.3с) и прозрачности (>= 0.25).
+    - Умный isDuped через Raycast вниз от токена.
+    - Прерывание DUPED_INSPIRE ради диска, если дюпу жить > 7с и хватает баффа.
+    - Полный Heartbeat + детект собранного токена по подъёму вверх (>= 0.15 стада после 0.3с grace).
     - Остановить полностью: getgenv().__inspireShowerStop()
 ]]
 
@@ -29,11 +30,10 @@ end
 -- SETTINGS
 -- ============================================================
 
--- Бинд включения/выключения (можно менять тут или через InspireShower.SetBind("G"))
 local TOGGLE_KEY = Enum.KeyCode.F6
 local enabled = true
 
--- Значения по умолчанию (перезаписываются авто-детектом из RetrievePlayerStats)
+-- Перезаписываются авто-детектом из RetrievePlayerStats
 local ABILITY_TOKEN_MULTIPLIER = 1.21
 local DIGITAL_BEE_LEVEL = 23
 local STATS_REFRESH_INTERVAL = 30
@@ -52,23 +52,21 @@ local NORMAL_INSPIRE_HOLD = 0.1
 local DUPED_INSPIRE_HOLD = 1.1
 
 -- Прерывание DUPED_INSPIRE ради диска Star Shower
-local DUPED_INTERRUPT_MIN_TOKEN_LIFE = 7.0 -- прерываем дюп только если ему жить > 7.0с
-local DUPED_INTERRUPT_MIN_BUFF = 0.8       -- и баффа хватает, чтобы успеть за диском
+local DUPED_INTERRUPT_MIN_TOKEN_LIFE = 7.0
+local DUPED_INTERRUPT_MIN_BUFF = 0.8
 
--- Детект подобранного токена (подъём вверх при сборе / прозрачность)
+-- Детект подобранного токена
 local TOKEN_PICKED_RISE_THRESHOLD = 0.15
 local TOKEN_PICKED_TRANSPARENCY = 0.25
-local TOKEN_PICKED_GRACE = 0.3             -- grace-окно после спавна от ложного подскока
+local TOKEN_PICKED_GRACE = 0.3
 
--- Star Shower settings (FIFO + учёт пачки)
+-- Star Shower settings
 local SHOWER_ENABLED = true
 local SHOWER_DISK_SIZE_X = 8.0
 local SHOWER_SIZE_TOLERANCE = 1.0
-local SHOWER_EXTEND_AT = 1.7               -- базовый момент лута последнего диска (с)
-local SHOWER_MIN_EXTEND_AT = 0.9           -- нижний предел при большой пачке дисков
-local SHOWER_PACK_STEP = 0.25              -- на сколько секунд раньше брать диск за каждый следующий в очереди
-local SHOWER_MAX_AGE = 2.0
-local SHOWER_HOLD = 0.3
+local SHOWER_EXTEND_AT = 1.8             -- ждать ровно 1.8с перед ТП на диск
+local SHOWER_MAX_HOLD = 3.0              -- аварийный потолок удержания (обычно отпускает раньше, когда диск пропадёт)
+local SHOWER_MAX_AGE = 4.0               -- запас в очереди, чтобы диск не выкидывало из-за пинга (удаляется по DescendantRemoving)
 local SHOWER_Y_OFFSET = 3.0
 local SHOWER_EMERGENCY_BUFF_REM = 0.6
 local SHOWER_VS_INSPIRE_THRESHOLD = 2.0
@@ -115,8 +113,9 @@ local multiInspireMode = false
 
 -- Общий Heartbeat CFrame lock (для Duped Inspire и Star Shower)
 local holdUntil = 0
+local holdStartedAt = 0
 local holdPart = nil
-local holdData = nil     -- ссылка на activeTokens[part] для возврата при прерывании
+local holdData = nil
 local freezeActive = false
 local freezeLabel = ""
 local freezeLockCF = nil
@@ -179,7 +178,6 @@ local function isShowerDisk(obj)
 	return math.abs(obj.Size.X - SHOWER_DISK_SIZE_X) < SHOWER_SIZE_TOLERANCE
 end
 
--- Умный isDuped через Raycast вниз от самого токена (не зависит от высоты игрока)
 local dupedRayParams = RaycastParams.new()
 dupedRayParams.FilterType = Enum.RaycastFilterType.Exclude
 dupedRayParams.IgnoreWater = true
@@ -205,7 +203,6 @@ local function isDuped(part)
 		return h > DUPED_HEIGHT_THRESHOLD, h, "RAY"
 	end
 
-	-- Fallback, если луч не нашёл землю под токеном
 	local root = getRoot()
 	if not root then return false, 0, "NONE" end
 	local h = part.Position.Y - root.Position.Y
@@ -690,7 +687,7 @@ local function getBuffRemaining()
 end
 
 -- ============================================================
--- CLEANUP & FIFO SHOWER PACK TIMING
+-- CLEANUP & STRICT FIFO
 -- ============================================================
 
 local function cleanupExpiredTokens()
@@ -717,25 +714,17 @@ local function cleanupExpiredShowers()
 	end
 end
 
--- Возвращает (старейший диск, количество остальных живых дисков в пачке)
-local function getOldestShowerAndPack()
+local function getOldestShower()
 	local best = nil
-	local aliveCount = 0
 	for i = 1, #showerQueue do
 		local entry = showerQueue[i]
 		if entry and not entry.teleported and entry.part and entry.part.Parent then
-			aliveCount += 1
 			if not best or entry.seq < best.seq then
 				best = entry
 			end
 		end
 	end
-	return best, math.max(0, aliveCount - 1)
-end
-
--- Динамический порог возраста для пачки дисков
-local function getShowerTargetAge(aheadCount)
-	return math.max(SHOWER_MIN_EXTEND_AT, SHOWER_EXTEND_AT - aheadCount * SHOWER_PACK_STEP)
+	return best
 end
 
 -- ============================================================
@@ -808,7 +797,8 @@ local function teleportToToken(data, reason)
 		freezeCharacter(lockPos, "DUPED_INSPIRE")
 		holdPart = data.part
 		holdData = data
-		holdUntil = tick() + DUPED_INSPIRE_HOLD
+		holdStartedAt = now
+		holdUntil = now + DUPED_INSPIRE_HOLD
 
 		log(string.format("TP -> %s DUPED | reason=%s | FREEZE %.1fs | pos=%.1f,%.1f,%.1f",
 			data.kind, tostring(reason), DUPED_INSPIRE_HOLD, lockPos.X, lockPos.Y, lockPos.Z))
@@ -816,7 +806,8 @@ local function teleportToToken(data, reason)
 		pcall(function() root.CFrame = CFrame.new(data.part.Position) end)
 		holdPart = nil
 		holdData = nil
-		holdUntil = tick() + NORMAL_INSPIRE_HOLD
+		holdStartedAt = now
+		holdUntil = now + NORMAL_INSPIRE_HOLD
 
 		log(string.format("TP -> %s NORMAL | reason=%s | hold=%.1fs",
 			data.kind, tostring(reason), NORMAL_INSPIRE_HOLD))
@@ -849,11 +840,15 @@ local function teleportToToken(data, reason)
 		end
 	end
 
-	task.delay(NORMAL_INSPIRE_HOLD, function() teleportBusy = false end)
+	task.delay(NORMAL_INSPIRE_HOLD, function()
+		if freezeLabel:sub(1, 7) ~= "SHOWER#" then
+			teleportBusy = false
+		end
+	end)
 	return true
 end
 
-local function teleportToShower(entry, reason, buffRemaining, aheadCount)
+local function teleportToShower(entry, reason, buffRemaining)
 	if teleportBusy then return false end
 	if not entry or not entry.part or not entry.part.Parent then return false end
 	local now = tick()
@@ -866,19 +861,18 @@ local function teleportToShower(entry, reason, buffRemaining, aheadCount)
 
 	local targetPos = Vector3.new(entry.part.Position.X, entry.part.Position.Y + SHOWER_Y_OFFSET, entry.part.Position.Z)
 	local age = now - entry.spawnTime
-	local dynamicHold = (aheadCount and aheadCount > 0) and math.min(SHOWER_HOLD, 0.18) or SHOWER_HOLD
 
 	pcall(function() root.CFrame = CFrame.new(targetPos) end)
 	freezeCharacter(targetPos, "SHOWER#" .. tostring(entry.seq))
 	holdPart = entry.part
 	holdData = nil
-	holdUntil = tick() + dynamicHold
+	holdStartedAt = now
+	holdUntil = now + SHOWER_MAX_HOLD -- стоим до пропажи WarningDisk (это лишь аварийный потолок)
 	lastTeleport = now
 
-	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | pack=%d | buff=%.2fs | hold=%.2fs",
-		entry.seq, tostring(reason), age, (aheadCount or 0) + 1, buffRemaining, dynamicHold))
+	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | buff=%.2fs | hold=UNTIL_GONE",
+		entry.seq, tostring(reason), age, buffRemaining))
 
-	task.delay(dynamicHold, function() teleportBusy = false end)
 	return true
 end
 
@@ -892,23 +886,26 @@ local function makeDecision()
 
 	local now = tick()
 	local buffRemaining = getBuffRemaining()
-	local oldestShower, aheadCount = nil, 0
-	if SHOWER_ENABLED then
-		oldestShower, aheadCount = getOldestShowerAndPack()
-	end
-	local targetExtendAge = getShowerTargetAge(aheadCount)
+	local oldestShower = SHOWER_ENABLED and getOldestShower() or nil
 	local bestInspire = getMostExpiringInspire(nil)
 	local bestInspireRem = bestInspire and getRemaining(bestInspire) or 0
 
-	-- Обработка активного HOLD / FREEZE
 	if holdUntil > 0 then
-		-- 1) Досрочный выход из SHOWER, если диск уже исчез
-		if freezeLabel:sub(1, 7) == "SHOWER#" and (not holdPart or not holdPart.Parent) then
-			unfreezeCharacter()
-			holdUntil = 0
-			holdPart = nil
-			holdData = nil
-			teleportBusy = false
+		-- 1) Star Shower: стоим РОВНО до тех пор, пока WarningDisk не пропадёт (или аварийный потолок SHOWER_MAX_HOLD)
+		if freezeLabel:sub(1, 7) == "SHOWER#" then
+			local gone = (not holdPart or not holdPart.Parent or not holdPart:IsDescendantOf(Workspace))
+			if gone or now >= holdUntil then
+				local label = freezeLabel
+				local held = now - holdStartedAt
+				unfreezeCharacter()
+				holdUntil = 0
+				holdPart = nil
+				holdData = nil
+				teleportBusy = false
+				log(string.format("%s %s -> RELEASE (held=%.2fs)", label, gone and "GONE" or "MAX_HOLD", held))
+			else
+				return nil, nil, "HOLD_" .. freezeLabel
+			end
 		-- 2) Досрочный выход из DUPED_INSPIRE, если токен уже подобран/удалён
 		elseif freezeLabel == "DUPED_INSPIRE" and (not holdPart or not holdPart.Parent or (holdData and holdData.picked)) then
 			unfreezeCharacter()
@@ -916,16 +913,15 @@ local function makeDecision()
 			holdPart = nil
 			holdData = nil
 			teleportBusy = false
-		-- 3) ПРЕПРОРЫВАНИЕ DUPED_INSPIRE ради появившегося диска Star Shower!
+		-- 3) Прерывание DUPED_INSPIRE ради диска Star Shower (после 1.8с или экстренно)
 		elseif freezeLabel == "DUPED_INSPIRE" and oldestShower and holdData and not holdData.picked then
 			local dupedLife = getRemaining(holdData)
 			local showerAge = now - oldestShower.spawnTime
 			local canInterrupt = dupedLife > DUPED_INTERRUPT_MIN_TOKEN_LIFE
 				and (buffRemaining >= DUPED_INTERRUPT_MIN_BUFF or buffRemaining <= 0)
-				and (showerAge >= targetExtendAge or (buffRemaining > 0 and buffRemaining <= SHOWER_EMERGENCY_BUFF_REM))
+				and (showerAge >= SHOWER_EXTEND_AT or (buffRemaining > 0 and buffRemaining <= SHOWER_EMERGENCY_BUFF_REM))
 
 			if canInterrupt then
-				-- Возвращаем дюп в пул доступных токенов, чтобы вернуться к нему после диска
 				holdData.teleported = false
 				unfreezeCharacter()
 				holdUntil = 0
@@ -934,22 +930,23 @@ local function makeDecision()
 				teleportBusy = false
 				log(string.format("INTERRUPT DUPED (life=%.1fs) -> SHOWER #%d (age=%.2fs, buff=%.2fs)",
 					dupedLife, oldestShower.seq, showerAge, buffRemaining))
-				return "shower", oldestShower, "INTERRUPT_DUPED_FOR_SHOWER", aheadCount
+				return "shower", oldestShower, "INTERRUPT_DUPED_FOR_SHOWER"
 			end
 		end
 
 		if holdUntil > 0 then
 			if now < holdUntil then
-				return nil, nil, freezeActive and ("HOLD_" .. freezeLabel) or "NORMAL_HOLD", aheadCount
+				return nil, nil, freezeActive and ("HOLD_" .. freezeLabel) or "NORMAL_HOLD"
 			end
 			if freezeActive then unfreezeCharacter() end
 			holdUntil = 0
 			holdPart = nil
 			holdData = nil
+			teleportBusy = false
 		end
 	end
 
-	-- 1) Нет активного баффа Inspire — диск тоже ждёт до targetExtendAge по FIFO
+	-- 1) Нет активного баффа Inspire — ждём ровно 1.8с по FIFO
 	if buffRemaining <= 0 then
 		multiInspireMode = false
 		multiInspireTargetPart = nil
@@ -959,28 +956,28 @@ local function makeDecision()
 		inspireLifetimeHoldUntil = 0
 
 		if oldestShower then
-			if (now - oldestShower.spawnTime) >= targetExtendAge then
-				return "shower", oldestShower, "SHOWER_NO_BUFF_LATE_FIFO", aheadCount
+			if (now - oldestShower.spawnTime) >= SHOWER_EXTEND_AT then
+				return "shower", oldestShower, "SHOWER_NO_BUFF_AT_1.8S"
 			end
-			return nil, nil, string.format("WAIT_SHOWER_NO_BUFF_#%d_%.1f/%.2f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, targetExtendAge), aheadCount
+			return nil, nil, string.format("WAIT_SHOWER_NO_BUFF_#%d_%.1f/%.1f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, SHOWER_EXTEND_AT)
 		end
-		return nil, nil, "NO_ACTIVE_INSPIRE_BUFF", aheadCount
+		return nil, nil, "NO_ACTIVE_INSPIRE_BUFF"
 	end
 
-	-- 2) Самый старый диск дошёл до динамического порога пачки — забираем по FIFO
-	if oldestShower and (now - oldestShower.spawnTime) >= targetExtendAge then
-		return "shower", oldestShower, "SHOWER_FIFO_EXTEND", aheadCount
+	-- 2) Самый старый диск дошёл до 1.8с — забираем и стоим до его пропажи
+	if oldestShower and (now - oldestShower.spawnTime) >= SHOWER_EXTEND_AT then
+		return "shower", oldestShower, "SHOWER_FIFO_AT_1.8S"
 	end
 
 	-- 3) Бафф вот-вот упадёт (<= 0.6с): если Inspire нет ИЛИ он живёт > 2.0с — берём диск раньше
 	local preferDiskOverInspire = (oldestShower ~= nil) and (not bestInspire or bestInspireRem > SHOWER_VS_INSPIRE_THRESHOLD)
 	if preferDiskOverInspire and buffRemaining <= SHOWER_EMERGENCY_BUFF_REM then
-		return "shower", oldestShower, "SHOWER_EMERGENCY_BEFORE_INSPIRE", aheadCount
+		return "shower", oldestShower, "SHOWER_EMERGENCY_BEFORE_INSPIRE"
 	end
 
-	-- 4) Если есть диск и Inspire живёт > 2.0с — НЕ тратим Inspire, ждём диск
+	-- 4) Если есть диск и Inspire живёт > 2.0с — НЕ тратим Inspire, ждём диск до 1.8с
 	if preferDiskOverInspire then
-		return nil, nil, string.format("WAIT_SHOWER_PREFER_DISK_#%d_%.1f/%.2f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, targetExtendAge), aheadCount
+		return nil, nil, string.format("WAIT_SHOWER_PREFER_DISK_#%d_%.1f/%.1f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, SHOWER_EXTEND_AT)
 	end
 
 	-- 5) Очередь продления Inspire
@@ -995,31 +992,31 @@ local function makeDecision()
 			else
 				inspireLifetimeLastPart = nextInspire.part
 				inspireLifetimeHoldUntil = now + 1.1
-				return "token", nextInspire, "INSPIRE_LIFETIME_QUEUE_NEXT", aheadCount
+				return "token", nextInspire, "INSPIRE_LIFETIME_QUEUE_NEXT"
 			end
 		else
 			nextInspire = bestInspire
 			if nextInspire then
 				inspireLifetimeQueueMode = true
 				inspireLifetimeLastPart = nextInspire.part
-				return "token", nextInspire, "INSPIRE_LIFETIME_QUEUE_FIRST", aheadCount
+				return "token", nextInspire, "INSPIRE_LIFETIME_QUEUE_FIRST"
 			end
 		end
 	end
 
 	if buffRemaining <= INSPIRE_BUFF_REFRESH_THRESHOLD then
-		if bestInspire then return "token", bestInspire, "BUFF_<=0.5_INSPIRE", aheadCount end
+		if bestInspire then return "token", bestInspire, "BUFF_<=0.5_INSPIRE" end
 		local link = getLowestLifetimeToken("Token Link")
-		if link then return "token", link, "BUFF_<=0.5_TOKEN_LINK", aheadCount end
+		if link then return "token", link, "BUFF_<=0.5_TOKEN_LINK" end
 		if oldestShower then
-			return "shower", oldestShower, "BUFF_<=0.5_FALLBACK_SHOWER", aheadCount
+			return "shower", oldestShower, "BUFF_<=0.5_FALLBACK_SHOWER"
 		end
-		return nil, nil, "BUFF_<=0.5_NO_TOKEN", aheadCount
+		return nil, nil, "BUFF_<=0.5_NO_TOKEN"
 	end
 
 	return nil, nil, oldestShower
-		and string.format("WAIT_SHOWER_#%d_%.1f/%.2f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, targetExtendAge)
-		or "INSPIRE_BUFF_ACTIVE_WAIT", aheadCount
+		and string.format("WAIT_SHOWER_#%d_%.1f/%.1f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, SHOWER_EXTEND_AT)
+		or "INSPIRE_BUFF_ACTIVE_WAIT"
 end
 
 -- ============================================================
@@ -1078,9 +1075,12 @@ table.insert(conns, RunService.Heartbeat:Connect(function()
 	local buffRemaining = getBuffRemaining()
 	syncWalls(buffRemaining)
 
-	if teleportBusy then return end
+	-- Важно: во время SHOWER hold позволяем makeDecision проверять исчезновение диска!
+	if teleportBusy and freezeLabel:sub(1, 7) ~= "SHOWER#" then
+		return
+	end
 
-	local kind, target, reason, aheadCount = makeDecision()
+	local kind, target, reason = makeDecision()
 	if target then
 		if reason ~= lastDecision then
 			lastDecision = reason
@@ -1093,7 +1093,7 @@ table.insert(conns, RunService.Heartbeat:Connect(function()
 			end
 		end
 		if kind == "shower" then
-			teleportToShower(target, reason, buffRemaining, aheadCount)
+			teleportToShower(target, reason, buffRemaining)
 		else
 			teleportToToken(target, reason)
 		end
@@ -1168,7 +1168,7 @@ getgenv().InspireShower = {
 }
 
 print("========================================")
-print(string.format("[InspireShower] v2.6 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
-print(string.format("[InspireShower] Shower FIFO pack: extend=%.2fs step=%.2fs min=%.2fs", SHOWER_EXTEND_AT, SHOWER_PACK_STEP, SHOWER_MIN_EXTEND_AT))
+print(string.format("[InspireShower] v2.7 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
+print(string.format("[InspireShower] Shower: wait=%.1fs then hold UNTIL_GONE (max=%.1fs)", SHOWER_EXTEND_AT, SHOWER_MAX_HOLD))
 print(string.format("[InspireShower] Duped interrupt: life>%.1fs | minBuff=%.1fs | Raycast depth=%d", DUPED_INTERRUPT_MIN_TOKEN_LIFE, DUPED_INTERRUPT_MIN_BUFF, DUPED_RAYCAST_DEPTH))
 print("========================================")
