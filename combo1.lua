@@ -8,7 +8,7 @@ local Players           = game:GetService("Players")
 local Workspace         = game:GetService("Workspace")
 
 -- ====================== НАСТРОЙКИ ======================
-local FIREBASE_URL        = "https://combo-6dd8a-default-rtdb.europe-west1.firebasedatabase.app"
+local FIREBASE_URL        = "https://fb-proxy-sigma.vercel.app"
 local ACCOUNT_ID          = 1
 local TOTAL_ACCOUNTS      = 2
 local START_DELAY         = 10
