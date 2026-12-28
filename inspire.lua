@@ -1,14 +1,15 @@
 --[[
-    Inspire Auto Refresh v2.8 + Star Shower FIFO + Auto Stats + Toggle Bind
-    - Star Shower (WarningDisk, Size.X < 10, как в Marmot Z и atlasbss_anyplace.lua):
+    Inspire Auto Refresh v2.9 + Star Shower FIFO + Auto Stats + Toggle Bind
+    - Высота ТП на поле: использует точный текущий root.Position.Y (без подъёма над полем).
+      (Raycast с исключением Flowers срабатывает только если цель реально выше/ниже > 10 стадов.)
+    - Star Shower (WarningDisk, Size.X < 10):
         * ждёт SHOWER_EXTEND_AT (1.8с) по FIFO;
-        * ставит персонажа НА ЗЕМЛЮ ПОЛЯ под диском (Raycast вниз + HipHeight), без зависания в воздухе;
-        * держит X/Z до исчезновения WarningDisk (аварийный потолок SHOWER_MAX_HOLD = 3.0с).
-    - Невидимые стены: ставятся СРАЗУ в registerToken + syncWalls, высота 30, толщина 1.6 (без щели снизу).
-    - Token Link при окончании баффа (<= 0.5с) лутается ТОЛЬКО если на поле ровно 1 Inspire (== 1).
-      Если 0 или >= 2 Inspire — Token Link НЕ лутается (при >= 2 лутаются Inspire по истечению).
+        * стоит до исчезновения WarningDisk (аварийный потолок 3.0с);
+        * после пропажи диска ждёт SHOWER_NEXT_DELAY (0.05с) и переходит на следующий.
+    - Стены: ставятся СРАЗУ в registerToken + syncWalls (h=30, t=1.6, r=5.5).
+    - Token Link при окончании баффа (<= 0.5с): ТОЛЬКО если на поле ровно 1 Inspire (== 1).
     - Бинд вкл/выкл: F6 (сменить: InspireShower.SetBind("G")).
-    - Авто-детект AM / DGL из RetrievePlayerStats + Raycast isDuped + прерывание DUPED ради диска.
+    - Авто-детект AM / DGL + Raycast isDuped + прерывание DUPED ради диска.
     - Остановить полностью: getgenv().__inspireShowerStop()
 ]]
 
@@ -64,14 +65,15 @@ local TOKEN_PICKED_GRACE = 0.3
 local SHOWER_ENABLED = true
 local SHOWER_MAX_SIZE_X = 10.0           -- как в atlasbss_anyplace.lua (n.Size.X < 10)
 local SHOWER_EXTEND_AT = 1.8             -- ждать 1.8с перед ТП на диск
-local SHOWER_MAX_HOLD = 3.0              -- аварийный потолок (обычно отпускает раньше, когда диск пропадёт)
+local SHOWER_MAX_HOLD = 3.0              -- аварийный потолок (отпускает раньше, когда диск пропадёт)
+local SHOWER_NEXT_DELAY = 0.05           -- пауза после пропажи диска перед переходом на следующий
 local SHOWER_MAX_AGE = 4.0               -- запас в очереди от пинга
 local SHOWER_EMERGENCY_BUFF_REM = 0.6
 local SHOWER_VS_INSPIRE_THRESHOLD = 2.0
 
 local TELEPORT_COOLDOWN = 0
 
--- Усиленные невидимые стены (ставятся сразу при спавне токена)
+-- Усиленные невидимые стены
 local PROTECTED_RADIUS = 5.5
 local WALL_SEGMENTS = 16
 local WALL_HEIGHT = 30
@@ -99,6 +101,7 @@ local activeTokens = {}
 local showerQueue = {}   -- FIFO массив { part, seq, spawnTime, expiresAt, teleported }
 local showerByPart = {}  -- [BasePart] = entry
 local nextShowerSeq = 0
+local nextShowerAllowedAt = 0
 
 local inspireBuffEnd = 0
 local inspireBuffActive = false
@@ -190,6 +193,8 @@ local function buildExcludeList(extraPart)
 	if collectibles then table.insert(exclude, collectibles) end
 	local particles = Workspace:FindFirstChild("Particles")
 	if particles then table.insert(exclude, particles) end
+	local flowers = Workspace:FindFirstChild("Flowers")
+	if flowers then table.insert(exclude, flowers) end
 	for _, group in pairs(walls) do
 		for _, wp in ipairs(group) do
 			table.insert(exclude, wp)
@@ -198,23 +203,20 @@ local function buildExcludeList(extraPart)
 	return exclude
 end
 
--- Посадка ровно на землю поля под точкой (без зависания в воздухе)
-local function getGroundStandPos(pos, extraExclude)
-	groundRayParams.FilterDescendantsInstances = buildExcludeList(extraExclude)
-	local origin = Vector3.new(pos.X, pos.Y + 4, pos.Z)
-	local res = Workspace:Raycast(origin, Vector3.new(0, -DUPED_RAYCAST_DEPTH, 0), groundRayParams)
-
-	local hum = getHumanoid()
+-- Всегда держит точный текущий root.Position.Y, если цель на том же поле (|ΔY| <= 10)
+local function getSameFieldPos(targetPos, extraExclude)
 	local root = getRoot()
-	local standOffset = 3.0
-	if hum and root then
-		standOffset = hum.HipHeight + (root.Size.Y * 0.5)
+	if root and math.abs(targetPos.Y - root.Position.Y) <= 10 then
+		return Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
 	end
 
+	groundRayParams.FilterDescendantsInstances = buildExcludeList(extraExclude)
+	local origin = Vector3.new(targetPos.X, targetPos.Y + 4, targetPos.Z)
+	local res = Workspace:Raycast(origin, Vector3.new(0, -DUPED_RAYCAST_DEPTH, 0), groundRayParams)
 	if res then
-		return Vector3.new(pos.X, res.Position.Y + standOffset, pos.Z), res.Position.Y
+		return Vector3.new(targetPos.X, res.Position.Y + 2.5, targetPos.Z)
 	end
-	return Vector3.new(pos.X, pos.Y + standOffset * 0.5, pos.Z), pos.Y
+	return Vector3.new(targetPos.X, root and root.Position.Y or targetPos.Y, targetPos.Z)
 end
 
 local function isDuped(part)
@@ -460,7 +462,6 @@ local function createWall(part)
 	local group = {}
 	local circumference = 2 * math.pi * PROTECTED_RADIUS
 	local segmentLength = (circumference / WALL_SEGMENTS) * WALL_ARC_SCALE
-	-- Опускаем центр стены ниже токена, чтобы не было щели у земли
 	local centerY = part.Position.Y
 	for i = 1, WALL_SEGMENTS do
 		local angle = ((i - 1) / WALL_SEGMENTS) * (2 * math.pi)
@@ -579,7 +580,6 @@ local function registerToken(part)
 	}
 	activeTokens[part] = data
 
-	-- Ставим стену МГНОВЕННО при регистрации токена, чтобы не успели подобрать до следующего Heartbeat
 	if enabled and not alreadyPicked then
 		local buffRem = getBuffRemaining()
 		if (data.kind == "Inspire" and buffRem > INSPIRE_BUFF_REFRESH_THRESHOLD)
@@ -806,7 +806,7 @@ local function getMostExpiringInspire(excludePart)
 end
 
 -- ============================================================
--- TELEPORTS (Inspire / Token Link / Star Shower FIFO)
+-- TELEPORTS (точный root.Position.Y на поле!)
 -- ============================================================
 
 local function teleportToToken(data, reason)
@@ -821,9 +821,9 @@ local function teleportToToken(data, reason)
 	data.teleported = true
 	destroyWall(data.part)
 
-	if data.duped and data.kind == "Inspire" then
-		local lockPos = getGroundStandPos(data.part.Position, data.part)
+	local lockPos = getSameFieldPos(data.part.Position, data.part)
 
+	if data.duped and data.kind == "Inspire" then
 		pcall(function() root.CFrame = CFrame.new(lockPos) end)
 		freezeCharacter(lockPos, "DUPED_INSPIRE")
 		holdPart = data.part
@@ -834,8 +834,7 @@ local function teleportToToken(data, reason)
 		log(string.format("TP -> %s DUPED | reason=%s | FREEZE %.1fs | pos=%.1f,%.1f,%.1f",
 			data.kind, tostring(reason), DUPED_INSPIRE_HOLD, lockPos.X, lockPos.Y, lockPos.Z))
 	else
-		local standPos = getGroundStandPos(data.part.Position, data.part)
-		pcall(function() root.CFrame = CFrame.new(standPos) end)
+		pcall(function() root.CFrame = CFrame.new(lockPos) end)
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 		holdPart = nil
@@ -893,8 +892,8 @@ local function teleportToShower(entry, reason, buffRemaining)
 	teleportBusy = true
 	entry.teleported = true
 
-	-- Посадка РОВНО НА ЗЕМЛЮ ПОЛЯ под WarningDisk (без зависания в воздухе!)
-	local targetPos, groundY = getGroundStandPos(entry.part.Position, entry.part)
+	-- Остаёмся на ТОЧНОМ уровне поля (root.Position.Y)
+	local targetPos = getSameFieldPos(entry.part.Position, entry.part)
 	local age = now - entry.spawnTime
 
 	pcall(function() root.CFrame = CFrame.new(targetPos) end)
@@ -907,8 +906,8 @@ local function teleportToShower(entry, reason, buffRemaining)
 	holdUntil = now + SHOWER_MAX_HOLD
 	lastTeleport = now
 
-	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | groundY=%.1f | buff=%.2fs | hold=UNTIL_GONE",
-		entry.seq, tostring(reason), age, groundY, buffRemaining))
+	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | y=%.1f | buff=%.2fs | hold=UNTIL_GONE",
+		entry.seq, tostring(reason), age, targetPos.Y, buffRemaining))
 
 	return true
 end
@@ -923,13 +922,14 @@ local function makeDecision()
 
 	local now = tick()
 	local buffRemaining = getBuffRemaining()
-	local oldestShower = SHOWER_ENABLED and getOldestShower() or nil
+	local showerReady = now >= nextShowerAllowedAt
+	local oldestShower = (SHOWER_ENABLED and showerReady) and getOldestShower() or nil
 	local inspireCount = countUsableInspires()
 	local bestInspire = getMostExpiringInspire(nil)
 	local bestInspireRem = bestInspire and getRemaining(bestInspire) or 0
 
 	if holdUntil > 0 then
-		-- 1) Star Shower: стоим на земле под диском до пропажи WarningDisk
+		-- 1) Star Shower: стоим на уровне поля до пропажи WarningDisk, затем пауза 0.05с перед следующим
 		if freezeLabel:sub(1, 7) == "SHOWER#" then
 			local gone = (not holdPart or not holdPart.Parent or not holdPart:IsDescendantOf(Workspace))
 			if gone or now >= holdUntil then
@@ -940,7 +940,8 @@ local function makeDecision()
 				holdPart = nil
 				holdData = nil
 				teleportBusy = false
-				log(string.format("%s %s -> RELEASE (held=%.2fs)", label, gone and "GONE" or "MAX_HOLD", held))
+				nextShowerAllowedAt = now + SHOWER_NEXT_DELAY
+				log(string.format("%s %s -> RELEASE (held=%.2fs, next in %.2fs)", label, gone and "GONE" or "MAX_HOLD", held, SHOWER_NEXT_DELAY))
 			else
 				return nil, nil, "HOLD_" .. freezeLabel
 			end
@@ -984,7 +985,7 @@ local function makeDecision()
 		end
 	end
 
-	-- 1) Нет активного баффа Inspire — ждём ровно 1.8с по FIFO
+	-- 1) Нет активного баффа Inspire — ждём 1.8с по FIFO
 	if buffRemaining <= 0 then
 		multiInspireMode = false
 		multiInspireTargetPart = nil
@@ -1042,8 +1043,7 @@ local function makeDecision()
 		end
 	end
 
-	-- 6) Окончание баффа (<= 0.5с):
-	--    Token Link лутается ТОЛЬКО если на поле РОВНО 1 Inspire (inspireCount == 1)!
+	-- 6) Окончание баффа (<= 0.5с): Token Link ТОЛЬКО если ровно 1 Inspire (inspireCount == 1)
 	if buffRemaining <= INSPIRE_BUFF_REFRESH_THRESHOLD then
 		if inspireCount == 1 then
 			local link = getLowestLifetimeToken("Token Link")
@@ -1156,6 +1156,7 @@ end))
 table.insert(conns, LocalPlayer.CharacterAdded:Connect(function()
 	teleportBusy = false
 	lastTeleport = 0
+	nextShowerAllowedAt = 0
 	multiInspireHoldUntil = 0
 	multiInspireTargetPart = nil
 	multiInspireMode = false
@@ -1214,7 +1215,6 @@ getgenv().InspireShower = {
 }
 
 print("========================================")
-print(string.format("[InspireShower] v2.8 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
-print(string.format("[InspireShower] Shower: Size.X<%.1f | wait=%.1fs | ground-Raycast | UNTIL_GONE", SHOWER_MAX_SIZE_X, SHOWER_EXTEND_AT))
-print(string.format("[InspireShower] Walls: r=%.1f h=%.1f t=%.1f | TokenLink ONLY if inspires==1", PROTECTED_RADIUS, WALL_HEIGHT, WALL_THICKNESS))
+print(string.format("[InspireShower] v2.9 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
+print(string.format("[InspireShower] Shower: wait=%.1fs | UNTIL_GONE | nextDelay=%.2fs | sameFieldY=root.Y", SHOWER_EXTEND_AT, SHOWER_NEXT_DELAY))
 print("========================================")
