@@ -1,13 +1,16 @@
 --[[
-    Inspire Auto Refresh v2.9 + Star Shower FIFO + Auto Stats + Toggle Bind
-    - Высота ТП на поле: использует точный текущий root.Position.Y (без подъёма над полем).
-      (Raycast с исключением Flowers срабатывает только если цель реально выше/ниже > 10 стадов.)
+    Inspire Auto Refresh v3.0 + Star Shower FIFO + Auto Stats + Toggle Bind
+    - Freeze lock держит ТОЛЬКО X и Z (Y остаётся под гравитацией) -> персонаж всегда стоит на самом поле.
     - Star Shower (WarningDisk, Size.X < 10):
         * ждёт SHOWER_EXTEND_AT (1.8с) по FIFO;
-        * стоит до исчезновения WarningDisk (аварийный потолок 3.0с);
-        * после пропажи диска ждёт SHOWER_NEXT_DELAY (0.05с) и переходит на следующий.
-    - Стены: ставятся СРАЗУ в registerToken + syncWalls (h=30, t=1.6, r=5.5).
-    - Token Link при окончании баффа (<= 0.5с): ТОЛЬКО если на поле ровно 1 Inspire (== 1).
+        * после ТП стоит на X/Z диска, пока НЕ выполнятся оба условия:
+          1) пришёл новый Apply баффа Inspire (gotBuff)
+          2) пропал тот WarningDisk (diskGone)
+          (аварийный потолок SHOWER_MAX_HOLD = 3.0с, если диск не дал Inspire).
+    - Стены для Token Link:
+        * блокируются при buffRemaining > 0.5с ИЛИ inspireCount >= 2;
+        * если баффа нет (<= 0.5с) и на поле только 1 Inspire (или 0) — Token Link НЕ блокируется.
+    - Token Link при окончании баффа (<= 0.5с) лутается ТОЛЬКО при inspireCount == 1.
     - Бинд вкл/выкл: F6 (сменить: InspireShower.SetBind("G")).
     - Авто-детект AM / DGL + Raycast isDuped + прерывание DUPED ради диска.
     - Остановить полностью: getgenv().__inspireShowerStop()
@@ -65,8 +68,7 @@ local TOKEN_PICKED_GRACE = 0.3
 local SHOWER_ENABLED = true
 local SHOWER_MAX_SIZE_X = 10.0           -- как в atlasbss_anyplace.lua (n.Size.X < 10)
 local SHOWER_EXTEND_AT = 1.8             -- ждать 1.8с перед ТП на диск
-local SHOWER_MAX_HOLD = 3.0              -- аварийный потолок (отпускает раньше, когда диск пропадёт)
-local SHOWER_NEXT_DELAY = 0.05           -- пауза после пропажи диска перед переходом на следующий
+local SHOWER_MAX_HOLD = 3.0              -- аварийный потолок (обычно отпускает по gotBuff + diskGone)
 local SHOWER_MAX_AGE = 4.0               -- запас в очереди от пинга
 local SHOWER_EMERGENCY_BUFF_REM = 0.6
 local SHOWER_VS_INSPIRE_THRESHOLD = 2.0
@@ -101,10 +103,10 @@ local activeTokens = {}
 local showerQueue = {}   -- FIFO массив { part, seq, spawnTime, expiresAt, teleported }
 local showerByPart = {}  -- [BasePart] = entry
 local nextShowerSeq = 0
-local nextShowerAllowedAt = 0
 
 local inspireBuffEnd = 0
 local inspireBuffActive = false
+local inspireApplyCount = 0
 
 local lastTeleport = 0
 local teleportBusy = false
@@ -113,14 +115,15 @@ local multiInspireHoldUntil = 0
 local multiInspireTargetPart = nil
 local multiInspireMode = false
 
--- Общий Heartbeat CFrame lock (для Duped Inspire и Star Shower)
+-- Общий Heartbeat XZ lock (для Duped Inspire и Star Shower; Y не трогаем!)
 local holdUntil = 0
 local holdStartedAt = 0
 local holdPart = nil
 local holdData = nil
+local showerApplySeq = 0
 local freezeActive = false
 local freezeLabel = ""
-local freezeLockCF = nil
+local freezeLockPos = nil
 local freezeConnection = nil
 
 local inspireLifetimeQueueMode = false
@@ -203,10 +206,10 @@ local function buildExcludeList(extraPart)
 	return exclude
 end
 
--- Всегда держит точный текущий root.Position.Y, если цель на том же поле (|ΔY| <= 10)
-local function getSameFieldPos(targetPos, extraExclude)
+-- Координаты X, Z цели с текущей Y персонажа (если на другом уровне > 12 стадов — Raycast на землю)
+local function getTargetPos(targetPos, extraExclude)
 	local root = getRoot()
-	if root and math.abs(targetPos.Y - root.Position.Y) <= 10 then
+	if root and math.abs(targetPos.Y - root.Position.Y) <= 12 then
 		return Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
 	end
 
@@ -214,7 +217,7 @@ local function getSameFieldPos(targetPos, extraExclude)
 	local origin = Vector3.new(targetPos.X, targetPos.Y + 4, targetPos.Z)
 	local res = Workspace:Raycast(origin, Vector3.new(0, -DUPED_RAYCAST_DEPTH, 0), groundRayParams)
 	if res then
-		return Vector3.new(targetPos.X, res.Position.Y + 2.5, targetPos.Z)
+		return Vector3.new(targetPos.X, res.Position.Y + 2.0, targetPos.Z)
 	end
 	return Vector3.new(targetPos.X, root and root.Position.Y or targetPos.Y, targetPos.Z)
 end
@@ -373,7 +376,7 @@ statsThread = task.spawn(function()
 end)
 
 -- ============================================================
--- CHARACTER FREEZE / UNFREEZE (Heartbeat CFrame Lock)
+-- CHARACTER FREEZE / UNFREEZE (Heartbeat XZ Lock — Y свободен!)
 -- ============================================================
 
 local function freezeCharacter(lockPosition, label)
@@ -383,7 +386,7 @@ local function freezeCharacter(lockPosition, label)
 
 	freezeActive = true
 	freezeLabel = label or "LOCK"
-	freezeLockCF = CFrame.new(lockPosition)
+	freezeLockPos = lockPosition
 
 	if hum then
 		hum.AutoRotate = false
@@ -393,20 +396,23 @@ local function freezeCharacter(lockPosition, label)
 		freezeConnection:Disconnect()
 	end
 	freezeConnection = RunService.Heartbeat:Connect(function()
-		if not freezeActive then return end
+		if not freezeActive or not freezeLockPos then return end
 		local r = getRoot()
-		if r and freezeLockCF then
-			r.CFrame = freezeLockCF
-			r.AssemblyLinearVelocity = Vector3.zero
+		if r then
+			-- Фиксируем ТОЛЬКО X и Z, а Y остаётся гравитации -> ноги ровно на земле поля!
+			r.CFrame = CFrame.new(freezeLockPos.X, r.Position.Y, freezeLockPos.Z) * r.CFrame.Rotation
+			local vel = r.AssemblyLinearVelocity
+			r.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
 			r.AssemblyAngularVelocity = Vector3.zero
 		end
 	end)
 
-	root.CFrame = freezeLockCF
-	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = CFrame.new(lockPosition.X, root.Position.Y, lockPosition.Z) * root.CFrame.Rotation
+	local vel = root.AssemblyLinearVelocity
+	root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
 	root.AssemblyAngularVelocity = Vector3.zero
 
-	log(string.format("FREEZE ON [%s] | pos=%.1f,%.1f,%.1f", freezeLabel, lockPosition.X, lockPosition.Y, lockPosition.Z))
+	log(string.format("FREEZE ON [%s] | XZ=(%.1f,%.1f)", freezeLabel, lockPosition.X, lockPosition.Z))
 end
 
 local function unfreezeCharacter()
@@ -415,7 +421,7 @@ local function unfreezeCharacter()
 	local hum = getHumanoid()
 
 	freezeActive = false
-	freezeLockCF = nil
+	freezeLockPos = nil
 
 	if freezeConnection then
 		freezeConnection:Disconnect()
@@ -423,7 +429,8 @@ local function unfreezeCharacter()
 	end
 
 	if root then
-		root.AssemblyLinearVelocity = Vector3.zero
+		local vel = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
 		root.AssemblyAngularVelocity = Vector3.zero
 	end
 
@@ -437,7 +444,7 @@ local function unfreezeCharacter()
 end
 
 -- ============================================================
--- INVISIBLE WALLS (усиленные, ставятся сразу при спавне токена)
+-- INVISIBLE WALLS (правильный блок Token Link)
 -- ============================================================
 
 local function destroyWall(part)
@@ -519,23 +526,28 @@ local function countUsableInspires()
 	return count
 end
 
+local function shouldWallToken(data, buffRemaining, inspireCount)
+	if data.kind == "Inspire" then
+		return buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD
+	elseif data.kind == "Token Link" then
+		-- Token Link блокируется при активном баффе (>0.5с) ИЛИ если на поле >= 2 Inspire.
+		-- Если баффа нет (<=0.5с) и на поле только 1 Inspire (или 0) — НЕ блокируется!
+		return (buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD) or (inspireCount >= 2)
+	end
+	return false
+end
+
 local function syncWalls(buffRemaining)
 	if not enabled then
 		destroyAllWalls()
 		return
 	end
-	local inspireExists = countUsableInspires() > 0
+	local inspireCount = countUsableInspires()
 	for part, data in pairs(activeTokens) do
 		if not isTokenUsable(part, data) then
 			destroyWall(part)
 		else
-			local shouldWall = false
-			if data.kind == "Inspire" then
-				shouldWall = buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD
-			elseif data.kind == "Token Link" then
-				shouldWall = inspireExists or buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD
-			end
-			if shouldWall then
+			if shouldWallToken(data, buffRemaining, inspireCount) then
 				if not walls[part] then createWall(part) end
 			else
 				destroyWall(part)
@@ -581,9 +593,7 @@ local function registerToken(part)
 	activeTokens[part] = data
 
 	if enabled and not alreadyPicked then
-		local buffRem = getBuffRemaining()
-		if (data.kind == "Inspire" and buffRem > INSPIRE_BUFF_REFRESH_THRESHOLD)
-			or (data.kind == "Token Link" and (buffRem > INSPIRE_BUFF_REFRESH_THRESHOLD or countUsableInspires() > 0)) then
+		if shouldWallToken(data, getBuffRemaining(), countUsableInspires()) then
 			createWall(part)
 		end
 		log(string.format("TOKEN + %s | life=%.2fs | %s (h=%.1f via %s)", data.kind, lifetime, duped and "DUPED" or "NORMAL", heightAbove, src))
@@ -709,7 +719,8 @@ table.insert(conns, ServerBuffEvent.OnClientEvent:Connect(function(action, buffN
 		if startTime and duration then
 			inspireBuffEnd = startTime + duration
 			inspireBuffActive = true
-			log(string.format("INSPIRE APPLY | dur=%.2fs | rem=%.2fs", duration, math.max(0, inspireBuffEnd - getServerNow())))
+			inspireApplyCount += 1
+			log(string.format("INSPIRE APPLY #%d | dur=%.2fs | rem=%.2fs", inspireApplyCount, duration, math.max(0, inspireBuffEnd - getServerNow())))
 		end
 	elseif action == "Remove" then
 		inspireBuffEnd = 0
@@ -806,7 +817,7 @@ local function getMostExpiringInspire(excludePart)
 end
 
 -- ============================================================
--- TELEPORTS (точный root.Position.Y на поле!)
+-- TELEPORTS (XZ-lock, Y свободен!)
 -- ============================================================
 
 local function teleportToToken(data, reason)
@@ -821,21 +832,22 @@ local function teleportToToken(data, reason)
 	data.teleported = true
 	destroyWall(data.part)
 
-	local lockPos = getSameFieldPos(data.part.Position, data.part)
+	local lockPos = getTargetPos(data.part.Position, data.part)
 
 	if data.duped and data.kind == "Inspire" then
-		pcall(function() root.CFrame = CFrame.new(lockPos) end)
+		pcall(function() root.CFrame = CFrame.new(lockPos.X, root.Position.Y, lockPos.Z) * root.CFrame.Rotation end)
 		freezeCharacter(lockPos, "DUPED_INSPIRE")
 		holdPart = data.part
 		holdData = data
 		holdStartedAt = now
 		holdUntil = now + DUPED_INSPIRE_HOLD
 
-		log(string.format("TP -> %s DUPED | reason=%s | FREEZE %.1fs | pos=%.1f,%.1f,%.1f",
-			data.kind, tostring(reason), DUPED_INSPIRE_HOLD, lockPos.X, lockPos.Y, lockPos.Z))
+		log(string.format("TP -> %s DUPED | reason=%s | FREEZE %.1fs | XZ=(%.1f,%.1f)",
+			data.kind, tostring(reason), DUPED_INSPIRE_HOLD, lockPos.X, lockPos.Z))
 	else
-		pcall(function() root.CFrame = CFrame.new(lockPos) end)
-		root.AssemblyLinearVelocity = Vector3.zero
+		pcall(function() root.CFrame = CFrame.new(lockPos.X, root.Position.Y, lockPos.Z) * root.CFrame.Rotation end)
+		local vel = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
 		root.AssemblyAngularVelocity = Vector3.zero
 		holdPart = nil
 		holdData = nil
@@ -892,28 +904,26 @@ local function teleportToShower(entry, reason, buffRemaining)
 	teleportBusy = true
 	entry.teleported = true
 
-	-- Остаёмся на ТОЧНОМ уровне поля (root.Position.Y)
-	local targetPos = getSameFieldPos(entry.part.Position, entry.part)
+	local targetPos = getTargetPos(entry.part.Position, entry.part)
 	local age = now - entry.spawnTime
 
-	pcall(function() root.CFrame = CFrame.new(targetPos) end)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
+	pcall(function() root.CFrame = CFrame.new(targetPos.X, root.Position.Y, targetPos.Z) * root.CFrame.Rotation end)
 	freezeCharacter(targetPos, "SHOWER#" .. tostring(entry.seq))
 	holdPart = entry.part
 	holdData = nil
 	holdStartedAt = now
 	holdUntil = now + SHOWER_MAX_HOLD
+	showerApplySeq = inspireApplyCount
 	lastTeleport = now
 
-	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | y=%.1f | buff=%.2fs | hold=UNTIL_GONE",
-		entry.seq, tostring(reason), age, targetPos.Y, buffRemaining))
+	log(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | XZ=(%.1f,%.1f) | buff=%.2fs | wait=BUFF+GONE",
+		entry.seq, tostring(reason), age, targetPos.X, targetPos.Z, buffRemaining))
 
 	return true
 end
 
 -- ============================================================
--- DECISION (Inspire vs Star Shower FIFO + strict Token Link rule)
+-- DECISION (Inspire vs Star Shower FIFO + gotBuff & diskGone)
 -- ============================================================
 
 local function makeDecision()
@@ -922,17 +932,19 @@ local function makeDecision()
 
 	local now = tick()
 	local buffRemaining = getBuffRemaining()
-	local showerReady = now >= nextShowerAllowedAt
-	local oldestShower = (SHOWER_ENABLED and showerReady) and getOldestShower() or nil
+	local oldestShower = SHOWER_ENABLED and getOldestShower() or nil
 	local inspireCount = countUsableInspires()
 	local bestInspire = getMostExpiringInspire(nil)
 	local bestInspireRem = bestInspire and getRemaining(bestInspire) or 0
 
 	if holdUntil > 0 then
-		-- 1) Star Shower: стоим на уровне поля до пропажи WarningDisk, затем пауза 0.05с перед следующим
+		-- 1) Star Shower: ждём ОБА условия — сначала начислился бафф Inspire, потом пропал WarningDisk
 		if freezeLabel:sub(1, 7) == "SHOWER#" then
-			local gone = (not holdPart or not holdPart.Parent or not holdPart:IsDescendantOf(Workspace))
-			if gone or now >= holdUntil then
+			local gotBuff = inspireApplyCount > showerApplySeq
+			local diskGone = (not holdPart or not holdPart.Parent or not holdPart:IsDescendantOf(Workspace))
+			local timedOut = now >= holdUntil
+
+			if (gotBuff and diskGone) or timedOut then
 				local label = freezeLabel
 				local held = now - holdStartedAt
 				unfreezeCharacter()
@@ -940,8 +952,8 @@ local function makeDecision()
 				holdPart = nil
 				holdData = nil
 				teleportBusy = false
-				nextShowerAllowedAt = now + SHOWER_NEXT_DELAY
-				log(string.format("%s %s -> RELEASE (held=%.2fs, next in %.2fs)", label, gone and "GONE" or "MAX_HOLD", held, SHOWER_NEXT_DELAY))
+				log(string.format("%s RELEASE | gotBuff=%s diskGone=%s timeout=%s held=%.2fs",
+					label, tostring(gotBuff), tostring(diskGone), tostring(timedOut), held))
 			else
 				return nil, nil, "HOLD_" .. freezeLabel
 			end
@@ -1003,7 +1015,7 @@ local function makeDecision()
 		return nil, nil, "NO_ACTIVE_INSPIRE_BUFF"
 	end
 
-	-- 2) Самый старый диск дошёл до 1.8с — забираем и стоим до пропажи
+	-- 2) Самый старый диск дошёл до 1.8с — забираем и ждём gotBuff + diskGone
 	if oldestShower and (now - oldestShower.spawnTime) >= SHOWER_EXTEND_AT then
 		return "shower", oldestShower, "SHOWER_FIFO_AT_1.8S"
 	end
@@ -1156,7 +1168,6 @@ end))
 table.insert(conns, LocalPlayer.CharacterAdded:Connect(function()
 	teleportBusy = false
 	lastTeleport = 0
-	nextShowerAllowedAt = 0
 	multiInspireHoldUntil = 0
 	multiInspireTargetPart = nil
 	multiInspireMode = false
@@ -1215,6 +1226,7 @@ getgenv().InspireShower = {
 }
 
 print("========================================")
-print(string.format("[InspireShower] v2.9 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
-print(string.format("[InspireShower] Shower: wait=%.1fs | UNTIL_GONE | nextDelay=%.2fs | sameFieldY=root.Y", SHOWER_EXTEND_AT, SHOWER_NEXT_DELAY))
+print(string.format("[InspireShower] v3.0 ACTIVE | Bind=%s", TOGGLE_KEY.Name))
+print("[InspireShower] Lock: XZ only (Y free on field) | Shower wait: gotBuff + diskGone")
+print("[InspireShower] TokenLink wall: ONLY when buff>0.5s or inspires>=2")
 print("========================================")
