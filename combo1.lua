@@ -1,5 +1,5 @@
 --[[
-   ALT Combo Coconut Thrower (Firebase v7 - Compact GUI)
+   ALT Combo Coconut Thrower (Firebase v7.1 - Fixed, Compact GUI)
    Delta-совместим, Lua 5.1.
 --]]
 
@@ -16,7 +16,8 @@ local COMBO_DELAY         = 11
 local CYCLE_COUNT         = 14
 local CYCLE_DELAY         = 10
 local COCONUT_INTERVAL    = 10
-local QUEUE_POLL_INTERVAL = 1
+local QUEUE_POLL_INTERVAL = 1 -- Единый GET /.json раз в 1 сек (экономия запросов)
+local STATUS_HEARTBEAT    = 15 -- PUT /status раз в 15 сек (или сразу при смене статуса)
 local SKIP_DELAY          = 0.2
 local COCONUT_SCAN        = 0.1
 local CHAIN_TIMEOUT       = 100
@@ -46,6 +47,7 @@ local startTime               = tick()
 local skipping                = false
 local comboLock               = false
 local comboStarting           = false
+local comboInCriticalWrite    = false
 local lastEquipTime           = 0
 local comboThrownBy           = 0
 local comboLockTime           = 0
@@ -61,27 +63,37 @@ local comboTimerStart         = 0
 local comboTimerDuration      = 0
 local comboTimerActive        = false
 
-local lastThrowTime           = os.time()
+local lastThrowTime           = 0
 local chainWatchActive        = false
 
 local guiMinimized            = false
 
 -- GUI размеры — без строк аккаунтов
 local GUI_W = 200
-local GUI_H = 122  -- точно под контент без дыр
+local GUI_H = 141  -- точно под контент с кнопкой Replace Backpack
 
-local cachedQueue    = 0
-local lastQueueCheck = 0
-local fbStatus       = "--"
+local cachedQueue          = 0
+local cachedValues         = {}
+local cachedLastUpdateTime = nil
+local cachedLastThrowTime  = 0
+local cachedPause          = nil
+local lastQueueCheck       = 0
+local lastSnapshotTime     = 0
+local lastStatusPushTime   = 0
+local lastStatusSentKey    = ""
+local fbStatus             = "--"
 
-local serverTimeDelta = 0
-local isPaused        = false
+local serverTimeDelta     = 0
+local isPaused            = false
+local pauseWriteInFlight  = false
+local lastPauseToggleTime = 0
 
 local valueHistory     = {}
 local lastWrittenValue = -1
 
 -- Queue safety / arbitration
 local queueWriteBusy      = false
+local queueWriteBusySince = 0
 local queueClaimBlocked   = false -- после броска не позволяем тому же аккаунту сразу вернуть очередь
 local lastQueueOwnerWrite = 0
 
@@ -89,6 +101,8 @@ local addLog
 local logLines = {"", "", ""}
 
 local fbWriteQueue = {}
+local myValueUrl   = FIREBASE_URL .. "/accountValues/" .. ACCOUNT_ID .. ".json"
+local myValueSeq   = 0
 
 -- ====================== СЕРВЕРНОЕ ВРЕМЯ ======================
 local function serverNow()
@@ -113,20 +127,34 @@ local function safeRequest(url, method, body)
             break
         end
         fbStatus = "ERR" .. attempt
-        task.wait(attempt * 1.5)
+        task.wait(attempt * 0.8)
     end
     if not result then fbStatus = "FAIL" end
     return result
 end
 
-local function fbWriteAsync(url, method, body)
-    table.insert(fbWriteQueue, {url = url, method = method, body = body})
+local function purgeQueuedWritesForUrl(url)
+    for i = #fbWriteQueue, 1, -1 do
+        if fbWriteQueue[i].url == url then
+            table.remove(fbWriteQueue, i)
+        end
+    end
+end
+
+local function fbWriteAsync(url, method, body, seq)
+    -- Если уже есть более свежая отложенная запись по тому же URL — заменяем её
+    purgeQueuedWritesForUrl(url)
+    table.insert(fbWriteQueue, {url = url, method = method, body = body, seq = seq})
 end
 
 task.spawn(function()
     while true do
         if #fbWriteQueue > 0 then
             local item = table.remove(fbWriteQueue, 1)
+            -- Не перезаписываем более свежее критическое значение accountValues
+            if item.url == myValueUrl and item.seq and item.seq < myValueSeq then
+                continue
+            end
             safeRequest(item.url, item.method, item.body)
         else
             task.wait(0.05)
@@ -134,102 +162,245 @@ task.spawn(function()
     end
 end)
 
+-- ====================== БЛОКИРОВКА ЗАПИСИ ОЧЕРЕДИ ======================
+local function acquireQueueLock(timeoutSec)
+    local deadline = tick() + (timeoutSec or 5)
+    while queueWriteBusy do
+        -- Защита от вечного зависания флага после сбоя/отмены потока
+        if queueWriteBusySince > 0 and (tick() - queueWriteBusySince) > 15 then
+            queueWriteBusy = false
+            queueWriteBusySince = 0
+            break
+        end
+        if tick() >= deadline then
+            return false
+        end
+        task.wait(0.05)
+    end
+    queueWriteBusy = true
+    queueWriteBusySince = tick()
+    return true
+end
+
+local function releaseQueueLock()
+    queueWriteBusy = false
+    queueWriteBusySince = 0
+end
+
+local function cancelComboThreadSafe()
+    if comboThread and not comboInCriticalWrite then
+        pcall(task.cancel, comboThread)
+        comboThread = nil
+    end
+end
+
 -- ====================== FIREBASE ФУНКЦИИ ======================
 local SV_TIMESTAMP = '{".sv":"timestamp"}'
 
 local function writeThrowBatch(nextQueue)
-    -- Критическая запись: queue + lastThrowTime должны уйти одним PATCH.
-    if queueWriteBusy then
+    nextQueue = math.floor(tonumber(nextQueue) or 0)
+    if not acquireQueueLock(5) then
         return false
     end
-    queueWriteBusy = true
 
-    local data = string.format(
-        '{"comboQueue":%d,"comboThrownBy":%d,"lastThrowTime":{".sv":"timestamp"}}',
-        nextQueue, ACCOUNT_ID
-    )
-    local ok = safeRequest(FIREBASE_URL .. "/.json", "PATCH", data) ~= nil
-    if ok then
-        cachedQueue    = nextQueue
-        lastQueueCheck = tick()
-        comboThrownBy  = ACCOUNT_ID
-        lastThrowTime  = serverNow()
+    local ok = false
+    local callOk, res = pcall(function()
+        local data = string.format(
+            '{"comboQueue":%d,"comboThrownBy":%d,"lastThrowTime":{".sv":"timestamp"},"comboQueueLastUpdate":{".sv":"timestamp"}}',
+            nextQueue, ACCOUNT_ID
+        )
+        return safeRequest(FIREBASE_URL .. "/.json", "PATCH", data)
+    end)
+
+    if callOk and res ~= nil then
+        ok                  = true
+        cachedQueue         = nextQueue
+        lastQueueCheck      = tick()
+        comboThrownBy       = ACCOUNT_ID
+        lastThrowTime       = serverNow()
         lastQueueOwnerWrite = tick()
     end
-    queueWriteBusy = false
+
+    releaseQueueLock()
     return ok
 end
 
-local function readQueue()
-    local body = safeRequest(FIREBASE_URL .. "/comboQueue.json", "GET")
-    if body and body ~= "null" then
-        local val = tonumber(body)
-        if val then
-            cachedQueue    = val
-            lastQueueCheck = tick()
-            return cachedQueue
+-- ====================== СНАПШОТ FIREBASE (1 ЗАПРОС ВМЕСТО 5) ======================
+local function parseAccountValuesJson(raw)
+    local values = {}
+    if not raw or raw == "null" then
+        return values
+    end
+    local trimmed = raw:match("^%s*(.-)%s*$")
+    if trimmed:sub(1, 1) == "[" then
+        -- Firebase RTDB возвращает числовые ключи 1,2 как JSON-массив: [null, 16, 39]
+        local inner = trimmed:sub(2, -2)
+        local idx   = 0
+        for token in inner:gmatch("[^,]+") do
+            local t   = token:match("^%s*(.-)%s*$")
+            local num = tonumber(t)
+            if num then
+                values[idx] = num
+            end
+            idx = idx + 1
+        end
+    else
+        -- Обычный JSON-объект: {"1":16,"2":39}
+        for id, val in trimmed:gmatch('"(%d+)"%s*:%s*(-?%d+)') do
+            values[tonumber(id)] = tonumber(val)
         end
     end
+    return values
+end
+
+local function refreshSnapshot(force)
+    if not force and lastSnapshotTime > 0 and (tick() - lastSnapshotTime) < (QUEUE_POLL_INTERVAL * 0.8) then
+        return true
+    end
+
+    local body = safeRequest(FIREBASE_URL .. "/.json", "GET")
+    if body == nil then
+        return false
+    end
+
+    local now = tick()
+    lastSnapshotTime = now
+    lastQueueCheck   = now
+
+    local trimmed = body:match("^%s*(.-)%s*$")
+    if trimmed == "null" or trimmed == "" then
+        cachedQueue          = 0
+        cachedValues         = {}
+        cachedLastUpdateTime = nil
+        cachedLastThrowTime  = 0
+        cachedPause          = false
+        return true
+    end
+
+    -- comboQueue
+    local qStr = trimmed:match('"comboQueue"%s*:%s*(-?%d+)')
+    if qStr then
+        cachedQueue = tonumber(qStr) or 0
+    elseif trimmed:find('"comboQueue"%s*:%s*null') or not trimmed:find('"comboQueue"%s*:') then
+        cachedQueue = 0
+    end
+
+    -- comboThrownBy
+    local tbStr = trimmed:match('"comboThrownBy"%s*:%s*(-?%d+)')
+    if tbStr then
+        comboThrownBy = tonumber(tbStr) or 0
+    end
+
+    -- comboQueueLastUpdate (ms -> sec)
+    local luStr = trimmed:match('"comboQueueLastUpdate"%s*:%s*(%d+)')
+    if luStr then
+        local ms = tonumber(luStr)
+        cachedLastUpdateTime = ms and math.floor(ms / 1000) or nil
+    end
+
+    -- lastThrowTime (ms -> sec)
+    local ltStr = trimmed:match('"lastThrowTime"%s*:%s*(%d+)')
+    if ltStr then
+        local ms = tonumber(ltStr)
+        local sec = ms and math.floor(ms / 1000) or 0
+        cachedLastThrowTime = sec
+        if sec > 0 then
+            lastThrowTime = math.max(lastThrowTime, sec)
+        end
+    end
+
+    -- globalPause
+    local gpStr = trimmed:match('"globalPause"%s*:%s*(%a+)')
+    cachedPause = (gpStr == "true")
+
+    -- accountValues (поддерживает и {...}, и [...])
+    local avObj = trimmed:match('"accountValues"%s*:%s*(%b{})')
+    if avObj then
+        cachedValues = parseAccountValuesJson(avObj)
+    else
+        local avArr = trimmed:match('"accountValues"%s*:%s*(%b[])')
+        if avArr then
+            cachedValues = parseAccountValuesJson(avArr)
+        else
+            cachedValues = {}
+        end
+    end
+
+    return true
+end
+
+local function readQueue()
+    if refreshSnapshot(false) then
+        return cachedQueue
+    end
+    -- Только при реальной сетевой ошибке оставляем кэш
     return cachedQueue > 0 and cachedQueue or nil
 end
 
 local function readQueueFresh()
-    lastQueueCheck = 0
-    return readQueue()
+    if refreshSnapshot(true) then
+        return cachedQueue
+    end
+    return cachedQueue > 0 and cachedQueue or nil
 end
 
 local function writeQueue(value)
-    value = tonumber(value) or 0
-    value = math.floor(value)
-
-    -- Очередь — критическое состояние. Пишем синхронно, чтобы следующий GET
-    -- не прочитал старое значение, пока локальный PUT ещё стоит в очереди.
-    if queueWriteBusy then
+    value = math.floor(tonumber(value) or 0)
+    if not acquireQueueLock(5) then
         return false
     end
 
-    queueWriteBusy = true
-    local ok = safeRequest(FIREBASE_URL .. "/comboQueue.json", "PUT", tostring(value)) ~= nil
-    if ok then
-        safeRequest(FIREBASE_URL .. "/comboQueueLastUpdate.json", "PUT", SV_TIMESTAMP)
-        cachedQueue    = value
-        lastQueueCheck = tick()
+    local ok = false
+    local callOk, res = pcall(function()
+        local data = string.format(
+            '{"comboQueue":%d,"comboQueueLastUpdate":{".sv":"timestamp"}}',
+            value
+        )
+        return safeRequest(FIREBASE_URL .. "/.json", "PATCH", data)
+    end)
+
+    if callOk and res ~= nil then
+        ok                  = true
+        cachedQueue         = value
+        lastQueueCheck      = tick()
         lastQueueOwnerWrite = tick()
     end
-    queueWriteBusy = false
+
+    releaseQueueLock()
     return ok
 end
 
 local function readLastUpdateTime()
-    local body = safeRequest(FIREBASE_URL .. "/comboQueueLastUpdate.json", "GET")
-    if body and body ~= "null" then
-        local ms = tonumber(body)
-        return ms and math.floor(ms / 1000) or nil
+    if lastSnapshotTime == 0 then
+        refreshSnapshot(true)
     end
-    return nil
+    return cachedLastUpdateTime
 end
 
 local function readLastThrowTime()
-    local body = safeRequest(FIREBASE_URL .. "/lastThrowTime.json", "GET")
-    if body and body ~= "null" then
-        local ms = tonumber(body)
-        return ms and math.floor(ms / 1000) or 0
+    if lastSnapshotTime == 0 then
+        refreshSnapshot(true)
     end
-    return 0
+    return cachedLastThrowTime
 end
 
 local function writeMyValue(value)
-    local url = FIREBASE_URL .. "/accountValues/" .. ACCOUNT_ID .. ".json"
+    myValueSeq = myValueSeq + 1
+    local seq = myValueSeq
 
     -- Значения 39 и выход из 39 критичны для очереди, поэтому для них
-    -- ждём подтверждение Firebase; обычные изменения остаются асинхронными.
+    -- очищаем старые отложенные записи и ждём подтверждение Firebase.
     local critical = (value == 39) or (lastWrittenValue == 39 and value ~= 39)
     if critical then
-        safeRequest(url, "PUT", tostring(value))
+        purgeQueuedWritesForUrl(myValueUrl)
+        safeRequest(myValueUrl, "PUT", tostring(value))
     else
-        fbWriteAsync(url, "PUT", tostring(value))
+        fbWriteAsync(myValueUrl, "PUT", tostring(value), seq)
     end
     lastWrittenValue = value
+    if value >= 0 then
+        cachedValues[ACCOUNT_ID] = value
+    end
 end
 
 local function writeMyValueIfSignificant(value)
@@ -240,35 +411,49 @@ local function writeMyValueIfSignificant(value)
     if sig then writeMyValue(value) end
 end
 
-local function readAllValues()
-    local body = safeRequest(FIREBASE_URL .. "/accountValues.json", "GET")
-    if body and body ~= "null" then
-        local values = {}
-        for id, val in body:gmatch('"(%d+)":(%d+)') do
-            values[tonumber(id)] = tonumber(val)
-        end
-        return values
+local function readAllValues(force)
+    if force or lastSnapshotTime == 0 then
+        refreshSnapshot(true)
     end
-    return nil
+    return cachedValues
 end
 
-local function writePauseFlag(paused)
-    fbWriteAsync(FIREBASE_URL .. "/globalPause.json", "PUT", paused and "true" or "false")
+local function writePauseFlagSync(paused)
+    pauseWriteInFlight  = true
+    lastPauseToggleTime = tick()
+    local pauseUrl = FIREBASE_URL .. "/globalPause.json"
+    purgeQueuedWritesForUrl(pauseUrl)
+    local ok = safeRequest(pauseUrl, "PUT", paused and "true" or "false") ~= nil
+    if ok then
+        cachedPause = paused
+    end
+    lastPauseToggleTime = tick()
+    pauseWriteInFlight  = false
+    return ok
 end
 
 local function readPauseFlag()
-    local body = safeRequest(FIREBASE_URL .. "/globalPause.json", "GET")
-    return body == "true"
+    if lastSnapshotTime == 0 then
+        refreshSnapshot(true)
+    end
+    return cachedPause
 end
 
-local function writeMyStatus(state)
+local function writeMyStatus(state, force)
     local safeVal = math.max(0, lastValue >= 0 and lastValue or 0)
+    local st      = state or "idle"
+    local key     = string.format("%d|%s|%s|%s", safeVal, tostring(cachedQueue == ACCOUNT_ID), tostring(comboLock), st)
+    if not force and key == lastStatusSentKey and (tick() - lastStatusPushTime) < STATUS_HEARTBEAT then
+        return
+    end
+    lastStatusSentKey  = key
+    lastStatusPushTime = tick()
     local data = string.format(
         '{"value":%d,"queue":%s,"lock":%s,"state":"%s"}',
         safeVal,
         tostring(cachedQueue == ACCOUNT_ID),
         tostring(comboLock),
-        state or "idle"
+        st
     )
     fbWriteAsync(FIREBASE_URL .. "/status/" .. ACCOUNT_ID .. ".json", "PUT", data)
 end
@@ -277,7 +462,7 @@ end
 local function syncServerTime()
     local body = safeRequest(
         FIREBASE_URL .. "/serverTimeSync/" .. ACCOUNT_ID .. ".json",
-        "PUT", '{".sv":"timestamp"}'
+        "PUT", SV_TIMESTAMP
     )
     if body and body ~= "null" then
         local ms = tonumber(body)
@@ -370,7 +555,6 @@ screenGui.Name         = "ComboThrower_" .. ACCOUNT_ID
 screenGui.ResetOnSpawn = false
 screenGui.Parent       = playerGui
 
--- Основная панель (без отдельной toggle кнопки слева)
 local frame = Instance.new("Frame")
 frame.Size                   = UDim2.new(0, GUI_W, 0, GUI_H)
 frame.Position               = UDim2.new(0, 8, 0, 8 + (ACCOUNT_ID - 1) * (GUI_H + 6))
@@ -383,7 +567,6 @@ frame.ClipsDescendants       = true
 frame.Visible                = true
 frame.Parent                 = screenGui
 
--- Цветная полоска сверху
 local topBar = Instance.new("Frame")
 topBar.Size             = UDim2.new(1, 0, 0, 2)
 topBar.Position         = UDim2.new(0, 0, 0, 0)
@@ -391,7 +574,6 @@ topBar.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
 topBar.BorderSizePixel  = 0
 topBar.Parent           = frame
 
--- ✅ Кнопка × — справа сверху внутри frame
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Size                   = UDim2.new(0, 16, 0, 14)
 toggleBtn.Position               = UDim2.new(1, -18, 0, 3)
@@ -405,43 +587,39 @@ toggleBtn.BorderSizePixel        = 0
 toggleBtn.ZIndex                 = 10
 toggleBtn.Parent                 = frame
 
--- Статус строка (не перекрывается кнопкой — оставляем место справа)
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size               = UDim2.new(1, -24, 0, 14)
-statusLabel.Position           = UDim2.new(0, 4, 0, 3)
+statusLabel.Size                   = UDim2.new(1, -24, 0, 14)
+statusLabel.Position               = UDim2.new(0, 4, 0, 3)
 statusLabel.BackgroundTransparency = 1
-statusLabel.Text               = "Val:-- | Q:-- | #" .. ACCOUNT_ID
-statusLabel.TextColor3         = Color3.fromRGB(220, 220, 220)
-statusLabel.Font               = Enum.Font.GothamBold
-statusLabel.TextSize           = 10
-statusLabel.TextXAlignment     = Enum.TextXAlignment.Left
-statusLabel.Parent             = frame
+statusLabel.Text                   = "Val:-- | Q:-- | #" .. ACCOUNT_ID
+statusLabel.TextColor3             = Color3.fromRGB(220, 220, 220)
+statusLabel.Font                   = Enum.Font.GothamBold
+statusLabel.TextSize               = 10
+statusLabel.TextXAlignment         = Enum.TextXAlignment.Left
+statusLabel.Parent                 = frame
 
--- Состояние
 local countdownLabel = Instance.new("TextLabel")
-countdownLabel.Size               = UDim2.new(1, -8, 0, 12)
-countdownLabel.Position           = UDim2.new(0, 4, 0, 19)
+countdownLabel.Size                   = UDim2.new(1, -8, 0, 12)
+countdownLabel.Position               = UDim2.new(0, 4, 0, 19)
 countdownLabel.BackgroundTransparency = 1
-countdownLabel.Text               = "Initializing..."
-countdownLabel.TextColor3         = Color3.fromRGB(255, 200, 80)
-countdownLabel.Font               = Enum.Font.Gotham
-countdownLabel.TextSize           = 9
-countdownLabel.TextXAlignment     = Enum.TextXAlignment.Left
-countdownLabel.Parent             = frame
+countdownLabel.Text                   = "Initializing..."
+countdownLabel.TextColor3             = Color3.fromRGB(255, 200, 80)
+countdownLabel.Font                   = Enum.Font.Gotham
+countdownLabel.TextSize               = 9
+countdownLabel.TextXAlignment         = Enum.TextXAlignment.Left
+countdownLabel.Parent                 = frame
 
--- Throws + FB
 local throwsLabel = Instance.new("TextLabel")
-throwsLabel.Size               = UDim2.new(1, -8, 0, 11)
-throwsLabel.Position           = UDim2.new(0, 4, 0, 33)
+throwsLabel.Size                   = UDim2.new(1, -8, 0, 11)
+throwsLabel.Position               = UDim2.new(0, 4, 0, 33)
 throwsLabel.BackgroundTransparency = 1
-throwsLabel.Text               = "Throws: 0 | FB: --"
-throwsLabel.TextColor3         = Color3.fromRGB(160, 200, 160)
-throwsLabel.Font               = Enum.Font.Gotham
-throwsLabel.TextSize           = 9
-throwsLabel.TextXAlignment     = Enum.TextXAlignment.Left
-throwsLabel.Parent             = frame
+throwsLabel.Text                   = "Throws: 0 | FB: --"
+throwsLabel.TextColor3             = Color3.fromRGB(160, 200, 160)
+throwsLabel.Font                   = Enum.Font.Gotham
+throwsLabel.TextSize               = 9
+throwsLabel.TextXAlignment         = Enum.TextXAlignment.Left
+throwsLabel.Parent                 = frame
 
--- Val прогресс бар
 local valBarBg = Instance.new("Frame")
 valBarBg.Size             = UDim2.new(1, -8, 0, 4)
 valBarBg.Position         = UDim2.new(0, 4, 0, 46)
@@ -455,7 +633,6 @@ valBarFill.BackgroundColor3 = Color3.fromRGB(255, 120, 0)
 valBarFill.BorderSizePixel  = 0
 valBarFill.Parent           = valBarBg
 
--- Таймер бар
 local timerBarBg = Instance.new("Frame")
 timerBarBg.Size             = UDim2.new(1, -8, 0, 4)
 timerBarBg.Position         = UDim2.new(0, 4, 0, 52)
@@ -470,40 +647,36 @@ timerBarFill.BackgroundColor3 = Color3.fromRGB(255, 200, 0)
 timerBarFill.BorderSizePixel  = 0
 timerBarFill.Parent           = timerBarBg
 
--- Предсказание
 local predictLabel = Instance.new("TextLabel")
-predictLabel.Size               = UDim2.new(1, -8, 0, 11)
-predictLabel.Position           = UDim2.new(0, 4, 0, 58)
+predictLabel.Size                   = UDim2.new(1, -8, 0, 11)
+predictLabel.Position               = UDim2.new(0, 4, 0, 58)
 predictLabel.BackgroundTransparency = 1
-predictLabel.Text               = "Pred: --"
-predictLabel.TextColor3         = Color3.fromRGB(180, 180, 100)
-predictLabel.Font               = Enum.Font.Code
-predictLabel.TextSize           = 8
-predictLabel.TextXAlignment     = Enum.TextXAlignment.Left
-predictLabel.Parent             = frame
+predictLabel.Text                   = "Pred: --"
+predictLabel.TextColor3             = Color3.fromRGB(180, 180, 100)
+predictLabel.Font                   = Enum.Font.Code
+predictLabel.TextSize               = 8
+predictLabel.TextXAlignment         = Enum.TextXAlignment.Left
+predictLabel.Parent                 = frame
 
--- 3 строки лога
 local logLabels = {}
 for i = 1, 3 do
     local lbl = Instance.new("TextLabel")
-    lbl.Size               = UDim2.new(1, -8, 0, 10)
-    lbl.Position           = UDim2.new(0, 4, 0, 70 + (i - 1) * 10)
+    lbl.Size                   = UDim2.new(1, -8, 0, 10)
+    lbl.Position               = UDim2.new(0, 4, 0, 70 + (i - 1) * 10)
     lbl.BackgroundTransparency = 1
-    lbl.Text               = ""
-    lbl.Font               = Enum.Font.Code
-    lbl.TextSize           = 8
-    lbl.TextXAlignment     = Enum.TextXAlignment.Left
-    lbl.TextColor3         = Color3.fromRGB(
+    lbl.Text                   = ""
+    lbl.Font                   = Enum.Font.Code
+    lbl.TextSize               = 8
+    lbl.TextXAlignment         = Enum.TextXAlignment.Left
+    lbl.TextColor3             = Color3.fromRGB(
         160 - (i - 1) * 30,
         220 - (i - 1) * 40,
         160 - (i - 1) * 30
     )
-    lbl.Parent  = frame
+    lbl.Parent   = frame
     logLabels[i] = lbl
 end
 
--- Кнопки — ровно под логом без дыры
--- Лог заканчивается на 70 + 2*10 + 10 = 100
 local BTN_Y = 102
 
 local btnReset = Instance.new("TextButton")
@@ -538,6 +711,17 @@ btnPause.Font             = Enum.Font.Gotham
 btnPause.TextSize         = 8
 btnPause.BorderSizePixel  = 0
 btnPause.Parent           = frame
+
+local btnReplaceBag = Instance.new("TextButton")
+btnReplaceBag.Size             = UDim2.new(1, -8, 0, 16)
+btnReplaceBag.Position         = UDim2.new(0, 4, 0, BTN_Y + 19)
+btnReplaceBag.BackgroundColor3 = Color3.fromRGB(110, 75, 160)
+btnReplaceBag.Text             = "Replace Backpack"
+btnReplaceBag.TextColor3       = Color3.fromRGB(255, 255, 255)
+btnReplaceBag.Font             = Enum.Font.Gotham
+btnReplaceBag.TextSize         = 8
+btnReplaceBag.BorderSizePixel  = 0
+btnReplaceBag.Parent           = frame
 
 -- ====================== ЛОГ ======================
 function addLog(msg)
@@ -599,10 +783,10 @@ end
 local function updateGUI()
     local safeVal = lastValue >= 0 and lastValue or 0
 
-    statusLabel.Text  = string.format("Val:%d | Q:%s | #%d%s",
+    statusLabel.Text = string.format("Val:%d | Q:%s | #%d%s",
         safeVal, tostring(cachedQueue), ACCOUNT_ID,
         isPaused and " ⏸" or "")
-    throwsLabel.Text  = string.format("Throws: %d | FB: %s", totalThrows, fbStatus)
+    throwsLabel.Text = string.format("Throws: %d | FB: %s", totalThrows, fbStatus)
 
     updateValBar()
     updatePredictLabel()
@@ -662,9 +846,9 @@ end
 
 -- ====================== ХАРТБИТ ======================
 task.spawn(function()
-    writeMyStatus("starting")
+    writeMyStatus("starting", true)
     while true do
-        task.wait(3)
+        task.wait(STATUS_HEARTBEAT)
         local state
         if isPaused then
             state = "paused"
@@ -677,8 +861,10 @@ task.spawn(function()
         else
             state = "idle"
         end
-        writeMyStatus(state)
-        writeMyValueIfSignificant(lastValue >= 0 and lastValue or 0)
+        writeMyStatus(state, true)
+        if firstUpdateReceived then
+            writeMyValueIfSignificant(lastValue >= 0 and lastValue or 0)
+        end
     end
 end)
 
@@ -715,11 +901,9 @@ task.spawn(function()
     end
 end)
 
--- ✅ Кнопка × справа сверху
 toggleBtn.MouseButton1Click:Connect(function()
     guiMinimized = not guiMinimized
     if guiMinimized then
-        -- Показываем только шапку
         frame.Size = UDim2.new(0, GUI_W, 0, 18)
         toggleBtn.Text = "▼"
         toggleBtn.BackgroundColor3 = Color3.fromRGB(40, 100, 40)
@@ -750,7 +934,7 @@ local function equipAccessory(itemType)
 end
 
 local function equipCanister()
-    if isAccessoryEquipped("Coconut Canister") then hasCanister = true; return end
+    hasCanister = isAccessoryEquipped("Coconut Canister")
     if hasCanister then return end
     if tick() - lastEquipTime < 3 then return end
     lastEquipTime = tick()
@@ -761,7 +945,7 @@ local function equipCanister()
 end
 
 local function equipPorcelain()
-    if isAccessoryEquipped("Porcelain Port-O-Hive") then hasPorcelain = true; return end
+    hasPorcelain = isAccessoryEquipped("Porcelain Port-O-Hive")
     if hasPorcelain then return end
     if tick() - lastEquipTime < 3 then return end
     lastEquipTime = tick()
@@ -771,9 +955,14 @@ local function equipPorcelain()
     end
 end
 
+local function syncEquipByValue(value)
+    if value < 0 then return end
+    if value <= 34 then equipCanister() else equipPorcelain() end
+end
+
 -- ====================== СБРОС ======================
 local function resetAllStates(reason)
-    if comboThread then pcall(task.cancel, comboThread); comboThread = nil end
+    cancelComboThreadSafe()
     if cycleThread then pcall(task.cancel, cycleThread); cycleThread = nil end
     comboLock               = false
     comboStarting           = false
@@ -942,7 +1131,26 @@ local function startCombo()
                     waitingCoconutGone = true
                     updateGUI()
                     addLog("Coconut mid-timer → restart")
-                    while coconutPresent do task.wait(COCONUT_SCAN) end
+                    while coconutPresent do
+                        task.wait(COCONUT_SCAN)
+                        if isPaused then
+                            waitingCoconutGone = false
+                            addLog("Abort: paused (coco)")
+                            writeQueue(findAccountWith39())
+                            return
+                        end
+                        if lastValue ~= 39 then
+                            waitingCoconutGone = false
+                            addLog("Abort: val<39 (coco)")
+                            writeQueue(findAccountWith39())
+                            return
+                        end
+                        if cachedQueue ~= ACCOUNT_ID then
+                            waitingCoconutGone = false
+                            addLog("Abort: Q moved (coco)")
+                            return
+                        end
+                    end
                     waitingCoconutGone = false
                     addLog("Gone → restart delay")
                 else
@@ -963,22 +1171,30 @@ local function startCombo()
                 return
             end
 
-            -- Первый бросок освобождает очередь; фоновый цикл продолжается независимо.
+            -- Критическая секция: запрещаем task.cancel, пока идёт PATCH очереди
+            comboInCriticalWrite = true
             local nextQ = findAccountWith39()
             SpawnCoconut()
             local writeOk = writeThrowBatch(nextQ)
+            if not writeOk then
+                -- Повторная попытка освободить очередь, чтобы эстафета не залипла
+                writeOk = writeQueue(nextQ)
+            end
+            comboInCriticalWrite = false
+
             queueClaimBlocked = writeOk
             coconutSeenWhileMyQueue = false
             writeMyStatus("threw")
             if writeOk then
                 addLog("Threw! → Acc" .. tostring(nextQ))
             else
-                addLog("Threw! → queue write failed")
+                addLog("Threw! → Q write FAIL")
             end
             startCycle(CYCLE_COUNT)
         end)
 
-        waitingCoconutGone = false
+        comboInCriticalWrite = false
+        waitingCoconutGone   = false
         stopGuiTimer()
 
         if not ok then
@@ -1027,7 +1243,7 @@ task.spawn(function()
                 and not skipping
                 and not isPaused
             then
-                addLog("My turn Q=" .. queueToUse .. " → combo")
+                addLog("My turn Q=" .. tostring(queueToUse) .. " → combo")
                 startCombo()
             else
                 if queueToUse ~= ACCOUNT_ID then
@@ -1049,15 +1265,46 @@ task.spawn(function()
     end
 end)
 
--- ====================== ПОЛЛИНГ ОЧЕРЕДИ ======================
+-- ====================== ЕДИНЫЙ ПОЛЛИНГ (ОЧЕРЕДЬ + ПАУЗА + ЗНАЧЕНИЯ) ======================
+local function applyRemotePauseIfChanged()
+    if pauseWriteInFlight or (tick() - lastPauseToggleTime) < 8 then
+        return
+    end
+    local serverPaused = cachedPause
+    if serverPaused ~= nil and serverPaused ~= isPaused then
+        isPaused = serverPaused
+        if isPaused then
+            cancelComboThreadSafe()
+            if cycleThread then pcall(task.cancel, cycleThread); cycleThread = nil end
+            stopGuiTimer()
+            comboLock      = false
+            comboStarting  = false
+            cycleActive    = false
+            ourCycleActive = false
+            skipping       = false
+            btnPause.BackgroundColor3 = Color3.fromRGB(180, 130, 0)
+            btnPause.Text             = "▶ Resume"
+            addLog("Remote pause")
+        else
+            btnPause.BackgroundColor3 = Color3.fromRGB(40, 80, 180)
+            btnPause.Text             = "⏸ Pause"
+            addLog("Remote resume")
+        end
+        updateGUI()
+    end
+end
+
 task.spawn(function()
     while not canThrow do task.wait(0.5) end
     while true do
         task.wait(QUEUE_POLL_INTERVAL)
+        -- Один GET /.json обновляет очередь, значения, паузу, lastThrowTime и lastUpdate
+        refreshSnapshot(false)
+        applyRemotePauseIfChanged()
+
         if isPaused then continue end
         if canThrow and not comboLock and not comboStarting
             and not skipping then
-            readQueue()
 
             if lastValue == 39 and not queueClaimBlocked then
                 claimQueueIfReady("poll")
@@ -1094,7 +1341,7 @@ PlayerAbilityEvent.OnClientEvent:Connect(function(data)
                 lastValueChangeTime = tick()
                 addValueHistory(value)
                 writeMyValueIfSignificant(value)
-                if value <= 34 then equipCanister() else equipPorcelain() end
+                syncEquipByValue(value)
                 updateGUI()
                 addLog("Init val=" .. value)
                 if value == 39 and not queueClaimBlocked then
@@ -1114,16 +1361,16 @@ PlayerAbilityEvent.OnClientEvent:Connect(function(data)
                 addValueHistory(value)
                 writeMyValueIfSignificant(value)
                 updateGUI()
-                if value <= 34 then equipCanister() else equipPorcelain() end
+                syncEquipByValue(value)
 
                 if value < 39 then
                     queueClaimBlocked = false
 
-                    if comboLock and comboThread then
-                        pcall(task.cancel, comboThread)
+                    if comboLock or comboStarting then
+                        cancelComboThreadSafe()
                         waitingCoconutGone = false
                         stopGuiTimer()
-                        comboThread   = nil
+                        comboStarting = false
                         comboLock     = false
                         comboLockTime = 0
                     end
@@ -1154,13 +1401,17 @@ end)
 
 -- ====================== КНОПКА ПАУЗЫ ======================
 btnPause.MouseButton1Click:Connect(function()
-    isPaused = not isPaused
-    writePauseFlag(isPaused)
+    local targetPause = not isPaused
+    isPaused = targetPause
+
+    task.spawn(function()
+        writePauseFlagSync(targetPause)
+    end)
 
     if isPaused then
         btnPause.BackgroundColor3 = Color3.fromRGB(180, 130, 0)
         btnPause.Text             = "▶ Resume"
-        if comboThread then pcall(task.cancel, comboThread); comboThread = nil end
+        cancelComboThreadSafe()
         if cycleThread then pcall(task.cancel, cycleThread); cycleThread = nil end
         stopGuiTimer()
         comboLock          = false
@@ -1190,34 +1441,7 @@ btnPause.MouseButton1Click:Connect(function()
     end
 end)
 
-task.spawn(function()
-    while not canThrow do task.wait(1) end
-    while true do
-        task.wait(3)
-        local serverPaused = readPauseFlag()
-        if serverPaused ~= isPaused then
-            isPaused = serverPaused
-            if isPaused then
-                if comboThread then pcall(task.cancel, comboThread); comboThread = nil end
-                if cycleThread then pcall(task.cancel, cycleThread); cycleThread = nil end
-                stopGuiTimer()
-                comboLock      = false
-                comboStarting  = false
-                cycleActive    = false
-                ourCycleActive = false
-                skipping       = false
-                btnPause.BackgroundColor3 = Color3.fromRGB(180, 130, 0)
-                btnPause.Text             = "▶ Resume"
-                addLog("Remote pause")
-            else
-                btnPause.BackgroundColor3 = Color3.fromRGB(40, 80, 180)
-                btnPause.Text             = "⏸ Pause"
-                addLog("Remote resume")
-            end
-            updateGUI()
-        end
-    end
-end)
+-- Удалённый синк паузы теперь работает внутри единого GET /.json поллинга (без лишних запросов)
 
 -- ====================== CHARACTERADDED ======================
 local function onCharacterAdded()
@@ -1226,7 +1450,9 @@ local function onCharacterAdded()
     task.wait(2)
     hasCanister  = false
     hasPorcelain = false
-    if lastValue <= 34 then equipCanister() else equipPorcelain() end
+    if firstUpdateReceived then
+        syncEquipByValue(lastValue)
+    end
     task.spawn(function()
         local cur = readQueueFresh()
         if cur == ACCOUNT_ID then
@@ -1242,7 +1468,9 @@ LP.CharacterAdded:Connect(onCharacterAdded)
 if LP.Character then
     task.spawn(function()
         task.wait(1)
-        if lastValue <= 34 then equipCanister() else equipPorcelain() end
+        if firstUpdateReceived then
+            syncEquipByValue(lastValue)
+        end
     end)
 end
 
@@ -1260,6 +1488,7 @@ task.spawn(function()
         addLog("Time sync fail — local time")
         serverTimeDelta = 0
     end
+    lastThrowTime = serverNow()
 
     while tick() - startTime < START_DELAY do
         if tick() - lastQueueCheck > 3 then readQueue() end
@@ -1273,27 +1502,31 @@ task.spawn(function()
     readQueue()
 
     local lastUpdate = readLastUpdateTime()
-    if lastUpdate and (serverNow() - lastUpdate) > 300 then
-        if ACCOUNT_ID == 1 then
-            local t = findAccountWith39()
-            writeQueue(t)
-            addLog("Queue idle >5m → reset to " .. tostring(t))
-        end
+    local startupIdleLimit = 300 + (ACCOUNT_ID - 1) * 30
+    if lastUpdate and (serverNow() - lastUpdate) > startupIdleLimit then
+        local t = findAccountWith39()
+        writeQueue(t)
+        addLog("Queue idle >5m → reset to " .. tostring(t))
     end
 
     local fbLast = readLastThrowTime()
     if fbLast and fbLast > 0 then
-        lastThrowTime = math.max(lastThrowTime, fbLast)
+        lastThrowTime = fbLast
     end
 
-    isPaused = readPauseFlag()
+    local remotePause = readPauseFlag()
+    if remotePause ~= nil then
+        isPaused = remotePause
+    end
     if isPaused then
         btnPause.BackgroundColor3 = Color3.fromRGB(180, 130, 0)
         btnPause.Text             = "▶ Resume"
         addLog("Started paused")
     end
 
-    writeMyValue(lastValue >= 0 and lastValue or 0)
+    if firstUpdateReceived then
+        writeMyValue(lastValue >= 0 and lastValue or 0)
+    end
     writeMyStatus("idle")
 
     canThrow = true
@@ -1318,12 +1551,11 @@ task.spawn(function()
         if isPaused then continue end
 
         local lastUpdate = readLastUpdateTime()
-        if lastUpdate and (serverNow() - lastUpdate) > 180 then
-            if ACCOUNT_ID == 1 then
-                local t = findAccountWith39()
-                writeQueue(t)
-                addLog("WD: Q dead → reset to " .. tostring(t))
-            end
+        local wdIdleLimit = 180 + (ACCOUNT_ID - 1) * 30
+        if lastUpdate and (serverNow() - lastUpdate) > wdIdleLimit then
+            local t = findAccountWith39()
+            writeQueue(t)
+            addLog("WD: Q dead → reset to " .. tostring(t))
         end
 
         if comboLock and comboLockTime > 0 and (tick() - comboLockTime) > 300 then
@@ -1388,7 +1620,14 @@ task.spawn(function()
 
             task.spawn(function()
                 if coconutPresent then
-                    while coconutPresent do task.wait(COCONUT_SCAN) end
+                    while coconutPresent do
+                        task.wait(COCONUT_SCAN)
+                        if isPaused or lastValue ~= 39 or cachedQueue ~= ACCOUNT_ID then
+                            chainWatchActive = false
+                            updateGUI()
+                            return
+                        end
+                    end
                 end
                 chainWatchActive = false
                 if canThrow and not comboLock
@@ -1434,8 +1673,21 @@ btnForce.MouseButton1Click:Connect(function()
     updateGUI()
 end)
 
+btnReplaceBag.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        lastEquipTime = 0
+        if isAccessoryEquipped("Coconut Canister") then
+            equipPorcelain()
+            addLog("Bag → Porcelain")
+        else
+            equipCanister()
+            addLog("Bag → Canister")
+        end
+        updateGUI()
+    end)
+end)
+
 -- ====================== СТАРТ ======================
-equipCanister()
 readQueue()
 updateGUI()
 addLog("Init #" .. ACCOUNT_ID)
