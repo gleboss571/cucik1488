@@ -10,7 +10,7 @@ local Workspace         = game:GetService("Workspace")
 -- ====================== НАСТРОЙКИ ======================
 local FIREBASE_URL        = "https://fb-proxy-sigma.vercel.app"
 local ACCOUNT_ID          = 1
-local TOTAL_ACCOUNTS      = 2
+local TOTAL_ACCOUNTS      = 3
 local START_DELAY         = 10
 local COMBO_DELAY         = 7
 local CYCLE_COUNT         = 4
