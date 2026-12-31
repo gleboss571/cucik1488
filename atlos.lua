@@ -1323,6 +1323,9 @@ local function distanceTo(target, flat)
 end
 
 local function findMatch(list, text, byKey)
+	if type(list) ~= "table" or type(text) ~= "string" then
+		return nil
+	end
 	if not byKey then
 		for _, item in ipairs(list) do
 			if not string.find(text, item, 1, true) then
@@ -2297,9 +2300,7 @@ do
 	do
 		local clone = uiParts.bar:Clone()
 		local indicator = clone.Indicator
-		clone.Title.Text = title .. " | IDLE"
-		uiParts.mainTitle = clone.Title
-		uiParts.baseTitle = title
+		clone.Title.Text = title
 		clone.Parent = ImageLabel
 
 		clone.InputBegan:Connect(function(n)
@@ -6719,7 +6720,7 @@ local function findPath(from, to, useCannon, nodes, links)
 	raycastParams.FilterType = Enum.RaycastFilterType.Include
 
 	local fallbackStartNode = nil
-	local fallbackStartDist = 35
+	local fallbackStartDist = 24
 
 	for k, nodePosition in pairs(nodePositions) do
 		local magnitude = (from - nodePosition).magnitude
@@ -6755,17 +6756,19 @@ local function findPath(from, to, useCannon, nodes, links)
 	local cameFrom = {}
 	local huge3 = math.huge
 	local iters = 0
-	local maxIters = 1500
-	local hScale = (useCannon and (from - to).magnitude >= 140) and 0.35 or 1
+	local maxIters = 4000
+	local hScale = (not nodes and useCannon and (from - to).magnitude >= 140) and 0.40 or 1
+	openSet[startNode] = { 0, magnitude * hScale, magnitude * hScale }
 
 	local fastTransport = {
-		BluePortal = 0.25,
-		RedPortal = 0.25,
-		Slingshot = 0.30,
-		BlueCannon = 0.35,
-		YellowCannon = 0.35,
+		BluePortal = 0.40,
+		RedPortal = 0.40,
+		Slingshot = 0.42,
+		BlueCannon = 0.42,
+		YellowCannon = 0.42,
 	}
 
+	local foundGoal = false
 	while iters < maxIters do
 		iters += 1
 		local currentNode = nil
@@ -6797,6 +6800,7 @@ local function findPath(from, to, useCannon, nodes, links)
 		openSet[currentNode] = nil
 		closedSet[currentNode] = true
 		if currentNode == goalNode then
+			foundGoal = true
 			break
 		end
 		local currentPosition = nodePositions[currentNode]
@@ -6829,6 +6833,10 @@ local function findPath(from, to, useCannon, nodes, links)
 				end
 			end
 		end
+	end
+
+	if not foundGoal then
+		return nil
 	end
 
 	local pathPoints = {}
@@ -6976,7 +6984,7 @@ local function walkTo(target, timeout, range)
 	end))
 
 	if timeout == true then
-		timeout = 2 + distanceTo(target, true) / getHumanoid().WalkSpeed
+		timeout = 2 + distanceTo(target, true) / math.max(getHumanoid().WalkSpeed, 16)
 	end
 
 	local lastCheckPos = getRootPart() and getRootPart().Position or target
@@ -7196,6 +7204,24 @@ do
 		local cannon = cfg.vars.cannon
 		local path = findPath(getRootPart().Position, to, cannon)
 
+		if not path and to.Y - getRootPart().Position.Y > 25 and workspace.Toys:FindFirstChild("Red Cannon") and distanceTo(workspace.Toys["Red Cannon"].Platform.Position, true) < 180 then
+			logger.log("No path -> Red Cannon fallback", stepLabel or "")
+			pcall(function()
+				if stepLabel == "Mountain Top Field" and handlers["Mountain Top Field"] then
+					handlers["Mountain Top Field"]()
+				else
+					useToyAt("Red Cannon", "Fire the Red Cannon")
+					task.wait(0.8)
+					input.prepareInput()
+					input.pressKey(Enum.KeyCode.Space)
+					getHumanoid():MoveTo(to)
+					task.wait(1.2)
+					waitForLanding()
+				end
+			end)
+			return
+		end
+
 		if not path and distanceTo(localPlayer.SpawnPos.Value.Position, true) > 9 then
 			logger.warn("No path found", stepLabel and "(" .. stepLabel .. ")" or nil)
 			getHumanoid().Health = 0
@@ -7214,7 +7240,10 @@ do
 			end
 
 			if not (waypoint.Label == "" or waypoint.Label == "Jump" or waypoint.Label == "Jump1") then
-				handlers[waypoint.Label](waypoint.Position)
+				local handlerFn = handlers[waypoint.Label]
+				if handlerFn then
+					handlerFn(waypoint.Position)
+				end
 				continue
 			end
 			local position2 = getRootPart().Position
@@ -7264,6 +7293,9 @@ do
 			getHumanoid():MoveTo(waypoint.Position)
 			local unstuckTries = 0
 			local autoGliderOpened = false
+			local lastHopAt = 0
+			local lastGlideTryAt = 0
+			local glideTries = 0
 
 			while distanceTo(waypoint.Position, true) > 4 do
 				local dt = RunService.Heartbeat:Wait()
@@ -7277,47 +7309,65 @@ do
 				local dropY = curPos.Y - waypoint.Position.Y
 				local flatDist = distanceTo(waypoint.Position, true)
 				local wantLowSpeedGlide = waypoint.Label == "" and hum.WalkSpeed < 40 and math.abs(dropY) < 6 and flatDist > 22
+				local hasGlider = localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) ~= nil
 
-				-- 1) При WalkSpeed < 40 (< x3 хасты) на прямом ровном участке: прыжок -> моментальный парашют -> повтор после приземления
-				if wantLowSpeedGlide and not autoGliderOpened and curState ~= Enum.HumanoidStateType.Climbing then
-					if curState == Enum.HumanoidStateType.Running or curState == Enum.HumanoidStateType.Landed then
-						pcall(function()
-							if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
-								input.prepareInput()
-								input.pressKey(Enum.KeyCode.LeftShift)
+				if hasGlider then
+					autoGliderOpened = true
+					glideTries = 0
+				end
+
+				-- 1) При WalkSpeed < 40 (< x3 хасты) на прямом открытом участке: прыжок -> ждём 0.14с / Freefall -> жмём Space пока реально не откроется Glider
+				if wantLowSpeedGlide and not hasGlider and curState ~= Enum.HumanoidStateType.Climbing then
+					if (curState == Enum.HumanoidStateType.Running or curState == Enum.HumanoidStateType.Landed) and (os.clock() - lastHopAt) >= 0.45 then
+						local fwd = Vector3.new(waypoint.Position.X - curPos.X, 0, waypoint.Position.Z - curPos.Z)
+						local clearAhead = true
+						if fwd.Magnitude > 0.5 then
+							local rParams = RaycastParams.new()
+							rParams.FilterType = Enum.RaycastFilterType.Exclude
+							rParams.FilterDescendantsInstances = { localPlayer.Character, getNavRampFolder() }
+							if workspace:Raycast(curPos, fwd.Unit * 10, rParams) then
+								clearAhead = false
 							end
-						end)
-						disableJumpRequests()
-						hum:MoveTo(waypoint.Position)
-					elseif curState == Enum.HumanoidStateType.Freefall or curState == Enum.HumanoidStateType.Jumping then
-						if localPlayer.Character and not localPlayer.Character:FindFirstChild("Glider") and not localPlayer.Character:FindFirstChild("Parachute") then
-							autoGliderOpened = true
+						end
+						if clearAhead then
+							lastHopAt = os.clock()
+							glideTries = 0
 							pcall(function()
-								input.prepareInput()
-								input.pressKey(Enum.KeyCode.Space)
+								if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
+									input.prepareInput()
+									input.pressKey(Enum.KeyCode.LeftShift)
+								end
 							end)
+							disableJumpRequests()
 							hum:MoveTo(waypoint.Position)
 						end
-					end
-				-- 2) Авто-парашют/глайдер на спусках (dropY > 12)
-				elseif curState == Enum.HumanoidStateType.Freefall and dropY > 12 and flatDist > 12 and not autoGliderOpened then
-					if localPlayer.Character and not localPlayer.Character:FindFirstChild("Glider") and not localPlayer.Character:FindFirstChild("Parachute") then
-						autoGliderOpened = true
+					elseif (curState == Enum.HumanoidStateType.Freefall or (curState == Enum.HumanoidStateType.Jumping and (os.clock() - lastHopAt) >= 0.14)) and glideTries < 3 and (os.clock() - lastGlideTryAt) >= 0.12 then
+						lastGlideTryAt = os.clock()
+						glideTries += 1
 						pcall(function()
-							if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
-								input.prepareInput()
-								input.pressKey(Enum.KeyCode.LeftShift)
-							end
 							input.prepareInput()
 							input.pressKey(Enum.KeyCode.Space)
 						end)
 						hum:MoveTo(waypoint.Position)
 					end
-				elseif autoGliderOpened then
-					local shouldClose = (flatDist < 10) or (curState ~= Enum.HumanoidStateType.Freefall and curState ~= Enum.HumanoidStateType.Jumping) or (not wantLowSpeedGlide and dropY < 5)
+				-- 2) Авто-парашют/глайдер на спусках (dropY > 12)
+				elseif curState == Enum.HumanoidStateType.Freefall and dropY > 12 and flatDist > 12 and not hasGlider and (os.clock() - lastGlideTryAt) >= 0.15 then
+					lastGlideTryAt = os.clock()
+					pcall(function()
+						if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.LeftShift)
+						end
+						input.prepareInput()
+						input.pressKey(Enum.KeyCode.Space)
+					end)
+					hum:MoveTo(waypoint.Position)
+				elseif hasGlider or autoGliderOpened then
+					local shouldClose = (flatDist < 10) or (stuckTime > 0.15) or (curState ~= Enum.HumanoidStateType.Freefall and curState ~= Enum.HumanoidStateType.Jumping) or (not wantLowSpeedGlide and dropY < 5)
 					if shouldClose then
 						autoGliderOpened = false
-						if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
+						glideTries = 0
+						if hasGlider then
 							pcall(function()
 								input.prepareInput()
 								input.pressKey(Enum.KeyCode.Space)
@@ -7362,7 +7412,8 @@ do
 				error("return", 0)
 			end
 
-			if not state.killingOnWay and state.killMobsOnWay and label ~= "Stick Bug" and label ~= "Crab Platform" and label ~= "Crab Approach" and label ~= "Tunnel Bear" and label ~= "King Beetle" then
+			local isBossLabel = label == "Mountain Top Field" or label == "Mondo Chick" or label == "Stick Bug" or label == "Crab Platform" or label == "Crab Approach" or label == "Tunnel Bear" or label == "King Beetle" or label == "Red Cannon" or label == "Hive"
+			if state.lastStatus ~= 3 and not state.killingOnWay and state.killMobsOnWay and not isBossLabel then
 				state.killingOnWay = true
 				pcall(state.killMobsOnWay, 95)
 				state.killingOnWay = nil
@@ -7373,16 +7424,65 @@ do
 				input.pressKey(Enum.KeyCode.LeftShift)
 			end
 
+			local gKey = tostring(label or "target")
 			if cfg.vars.movement ~= "Tween" then
-				travelTo(target, label)
+				local curP = getRootPart() and getRootPart().Position
+				local rc = workspace.Toys:FindFirstChild("Red Cannon")
+				-- Быстрый вылет на Mountain Top через Red Cannon (для Mondo Chick и др.)
+				if label == "Mountain Top Field" and curP and target.Y - curP.Y > 40 and rc and distanceTo(rc.Platform.Position, true) < 180 and handlers["Mountain Top Field"] then
+					pcall(handlers["Mountain Top Field"])
+					waitForLanding()
+				else
+					travelTo(target, label)
+				end
 			else
 				target += Vector3.new(0, 7, 0)
 				tweenTo(target, gentleTween)
 			end
 
 			if distanceTo(target) > 10 then
-				error("return", 0)
+				state.goToFails = state.goToFails or {}
+				state.lastGoToWarn = state.lastGoToWarn or {}
+				local fails = (state.goToFails[gKey] or 0) + 1
+				state.goToFails[gKey] = fails
+
+				if not state.lastGoToWarn[gKey] or os.clock() - state.lastGoToWarn[gKey] >= 4 then
+					state.lastGoToWarn[gKey] = os.clock()
+					logger.warn(string.format("goTo failed -> %s (x%d, dist=%.0f)", gKey, fails, distanceTo(target)))
+				end
+
+				if fails >= 2 and cfg.vars.movement ~= "Tween" then
+					state.goToFails[gKey] = 0
+					local curP = getRootPart() and getRootPart().Position
+					local rc = workspace.Toys:FindFirstChild("Red Cannon")
+					if label == "Mountain Top Field" and rc and distanceTo(rc.Platform.Position, true) < 220 and handlers["Mountain Top Field"] then
+						logger.log("goTo fallback Red Cannon -> Mountain Top Field")
+						pcall(handlers["Mountain Top Field"])
+						waitForLanding()
+					elseif curP and target.Y - curP.Y > 18 then
+						logger.log("goTo fallback smooth ramp ->", gKey)
+						pcall(climbToPlatform, target, label, false)
+					elseif rc and distanceTo(rc.Platform.Position, true) < 180 then
+						logger.log("goTo fallback Red Cannon ->", gKey)
+						pcall(function()
+							useToyAt("Red Cannon", "Fire the Red Cannon")
+							task.wait(0.8)
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.Space)
+							getHumanoid():MoveTo(target)
+							task.wait(1.2)
+							waitForLanding()
+						end)
+					end
+				end
+
+				if distanceTo(target) > 10 then
+					error("return", 0)
+				end
 			else
+				if state.goToFails then
+					state.goToFails[gKey] = 0
+				end
 				state.stopface = nil
 			end
 		end
@@ -7489,6 +7589,11 @@ do
 		ramp.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
 		ramp.Parent = getNavRampFolder()
 		table.insert(climbRamps, ramp)
+		task.delay(25, function()
+			if ramp and ramp.Parent then
+				ramp:Destroy()
+			end
+		end)
 		return ramp
 	end
 
@@ -7556,13 +7661,21 @@ do
 		local flatDist = flatVec.Magnitude
 
 		if dy > 1.0 then
-			-- Пологий угол подъёма шагом (<= 23°): на 1 стад вверх нужно минимум 2.4 стада длины
-			local minHoriz = math.max(dy * 2.4, 24)
+			-- Для очень больших перепадов (например Mushroom -> Mountain Top) сначала используем Red Cannon, если он рядом
+			local rc = workspace.Toys and workspace.Toys:FindFirstChild("Red Cannon")
+			if dy > 60 and label == "Mountain Top Field" and rc and distanceTo(rc.Platform.Position, true) < 200 and handlers["Mountain Top Field"] then
+				pcall(handlers["Mountain Top Field"])
+				waitForLanding()
+				return
+			end
+
+			-- Пологий угол подъёма шагом (<= 24°), но с ограничением вылета вбок, чтобы не улетать за карту
+			local minHoriz = math.clamp(dy * 2.2, 24, 180)
+			local spd = math.max(hum.WalkSpeed, 16)
 			if flatDist < minHoriz then
-				-- 2 пологих марша (в пределах открытого пространства над полем)
 				local dir = flatDist > 0.5 and flatVec.Unit or Vector3.new(1, 0, 0)
 				local side = Vector3.new(-dir.Z, 0, dir.X)
-				local stepH = minHoriz * 0.55
+				local stepH = math.min(minHoriz * 0.55, 70)
 				local midFloor = Vector3.new(
 					cur.X + side.X * stepH * 0.7 - dir.X * stepH * 0.4,
 					footY + dy * 0.52,
@@ -7585,12 +7698,11 @@ do
 
 				makeClimbPart(midFloor, Vector3.new(platformPos.X, targetFloorY, platformPos.Z))
 
-				walkRampStep(midFloor + Vector3.new(0, 3.0, 0), 6)
-				walkRampStep(topWalkPt, 7)
+				walkRampStep(midFloor + Vector3.new(0, 3.0, 0), math.max(6, (midFloor - cur).Magnitude / spd + 3))
+				walkRampStep(topWalkPt, math.max(7, (platformPos - midFloor).Magnitude / spd + 3))
 			else
-				-- Прямой плавный пологий подъём шагом прямо на платформу
 				makeClimbPart(Vector3.new(cur.X, footY, cur.Z), Vector3.new(platformPos.X, targetFloorY, platformPos.Z))
-				walkRampStep(topWalkPt, math.max(6, flatDist / math.max(hum.WalkSpeed, 16) + 3))
+				walkRampStep(topWalkPt, math.max(6, flatDist / spd + 3))
 			end
 		else
 			pcall(walkTo, topWalkPt, true, 6)
@@ -45340,41 +45452,9 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 		end
 	end
 
-	local function updateHeaderTitle()
-		if not uiParts or not uiParts.mainTitle then return end
-		local mode = "IDLE"
-		if state.honeystormUntil and os.clock() < state.honeystormUntil then
-			mode = "HONEYSTORM"
-		elseif state.killingOnWay then
-			mode = "ON-WAY"
-		elseif state.lastStatus == 1 then
-			mode = (state.lastField or currentFieldName) and ("FARM: " .. tostring(state.lastField or currentFieldName)) or "FARM"
-		elseif state.lastStatus == 2 then
-			mode = "CONVERT"
-		elseif state.lastStatus == 3 then
-			mode = "BOSS/COMBAT"
-		elseif cfg.autofarm.enabled and currentFieldName then
-			mode = "FARM: " .. tostring(currentFieldName)
-		end
-		local base = (uiParts.baseTitle and tostring(uiParts.baseTitle)) or "FUFLIK MACRO"
-		pcall(function()
-			uiParts.mainTitle.Text = base .. " | " .. mode
-		end)
-	end
-
-	task.spawn(function()
-		while ScreenGui and ScreenGui.Parent do
-			if uiParts and uiParts.mainTitle then
-				updateHeaderTitle()
-			end
-			task.wait(0.4)
-		end
-	end)
-
 	reportStatus = function(laststatus, lastfield)
 		if laststatus then state.lastStatus = laststatus end
 		if lastfield then state.lastField = lastfield end
-		updateHeaderTitle()
 
 		if not (not cfg.webhook.graph and not cfg.webhook.dashboard or not discord.hourstart) then
 			if not (not laststatus or discord.laststatus == laststatus) then
@@ -54365,6 +54445,8 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				local position2 = workspace.NPCs["Wind Shrine"].Platform.Position
 				reportStatus(3)
 				logger.log("Donating x" .. shrineamount, donateItem)
+				-- Ставим короткий КД до перехода, чтобы при сбое goTo не спамило "Donating x25 Oil" каждую секунду
+				setTimer("Wind Shrine", os.time() + 120)
 				goTo(position2 + Vector3.new(0, 10, 0), "Wind Shrine")
 				setTimer("Wind Shrine", os.time() + 3600)
 				gameApi:Event("WindShrineDonation", eggType, shrineamount)
@@ -54853,7 +54935,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 									farmStep({ loot = true, loot2 = true })
 								end)
 
-								if not ok5 and not (result2 == "return" or string.find(result2, "invalid key to 'next'", 1, true)) then
+								if not ok5 and not (result2 == "return" or (type(result2) == "string" and string.find(result2, "invalid key to 'next'", 1, true))) then
 									task.wait()
 									logger.warn(result2)
 									task.wait(1)
@@ -54936,7 +55018,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 									farmStep({ loot = true })
 								end)
 
-								if not ok4 and not (result == "return" or string.find(result, "invalid key to 'next'", 1, true)) then
+								if not ok4 and not (result == "return" or (type(result) == "string" and string.find(result, "invalid key to 'next'", 1, true))) then
 									task.wait()
 									logger.warn(result)
 									task.wait(1)
@@ -55274,7 +55356,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 										farmStep({ loot = true, loot2 = true })
 									end)
 
-									if not ok5 and not (result2 == "return" or string.find(result2, "invalid key to 'next'", 1, true)) then
+									if not ok5 and not (result2 == "return" or (type(result2) == "string" and string.find(result2, "invalid key to 'next'", 1, true))) then
 										task.wait()
 										logger.warn(result2)
 										task.wait(1)
@@ -55356,7 +55438,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 										farmStep({ loot = true })
 									end)
 
-									if not ok4 and not (result == "return" or string.find(result, "invalid key to 'next'", 1, true)) then
+									if not ok4 and not (result == "return" or (type(result) == "string" and string.find(result, "invalid key to 'next'", 1, true))) then
 										task.wait()
 										logger.warn(result)
 										task.wait(1)
@@ -56378,7 +56460,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					end
 				end)
 
-				if not ok2 and not (result == "return" or string.find(result, "invalid key to 'next'", 1, true)) then
+				if not ok2 and not (result == "return" or (type(result) == "string" and string.find(result, "invalid key to 'next'", 1, true))) then
 					task.wait()
 					logger.warn(result)
 					task.wait(1)
@@ -56493,7 +56575,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						end
 					end)
 
-					if not ok and not (result == "return" or string.find(result, "invalid key to 'next'", 1, true)) then
+					if not ok and not (result == "return" or (type(result) == "string" and string.find(result, "invalid key to 'next'", 1, true))) then
 						task.wait()
 						logger.warn(result)
 						task.wait(1)
@@ -56890,10 +56972,28 @@ do
 			local v123 = nil
 			local v124 = "d"
 
-			for k in pairs(tracked.stickbug) do
-				if not (not k:FindFirstChild("HumanoidRootPart") or not string.find(k.Name, "Stick Bug")) then
-					humanoidRootPart = k.HumanoidRootPart
-					break
+			local waitModel = os.clock()
+			while not humanoidRootPart and os.clock() - waitModel < 6 do
+				for k in pairs(tracked.stickbug) do
+					if k and k.Parent and k:FindFirstChild("HumanoidRootPart") and string.find(k.Name, "Stick Bug") then
+						humanoidRootPart = k.HumanoidRootPart
+						break
+					end
+				end
+				if not humanoidRootPart then
+					local monsters = workspace:FindFirstChild("Monsters")
+					if monsters then
+						for _, m in ipairs(monsters:GetChildren()) do
+							if m:FindFirstChild("HumanoidRootPart") and string.find(m.Name, "Stick Bug") then
+								tracked.stickbug[m] = true
+								humanoidRootPart = m.HumanoidRootPart
+								break
+							end
+						end
+					end
+				end
+				if not humanoidRootPart then
+					RunService.Heartbeat:Wait()
 				end
 			end
 
@@ -59200,7 +59300,7 @@ do
 		end
 
 		state.killMobsOnWay = function(maxDist)
-			if not cfg.autofarm.enabled then return end
+			if not cfg.autofarm.enabled or state.lastStatus == 3 then return end
 			local rp = getRootPart()
 			if not rp then return end
 			local now = os.clock()
@@ -59235,7 +59335,7 @@ do
 					local sp = monsterSpawners[entry[2]]
 					if sp and not mobCooldown(sp) then
 						local f = sp.Name == "WerewolfCave" and workspace.FlowerZones["Cactus Field"] or getFieldAt(sp.Position)
-						if f and availableFields[f.Name] and distanceTo(sp.Position, true) <= maxDist then
+						if f and availableFields[f.Name] and distanceTo(sp.Position, true) <= maxDist and math.abs(sp.Position.Y - rp.Position.Y) < 25 then
 							pcall(v131, entry[2], entry[3])
 							killedAny = true
 						end
@@ -59243,8 +59343,8 @@ do
 				end
 			end
 
-			if killedAny and savedField then
-				setField(savedField)
+			if savedField then
+				pcall(setField, savedField)
 			end
 		end
 
@@ -59898,28 +59998,28 @@ do
 								killStumpSnail(true)
 							end
 
-							if state.bees >= 15 and (v134.Type == "Rage" or string.find(v134.Description, "Werewolf")) and not mobCooldown(monsterSpawners.WerewolfCave) then
+							if state.bees >= 15 and (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Werewolf")) and not mobCooldown(monsterSpawners.WerewolfCave) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Werewolf" or "Auto Quest: Collecting rage tokens from Werewolf", "(" .. v134.Title .. ")")
 								if v131("WerewolfCave") then
 									return
 								end
 							end
 
-							if state.bees >= 15 and (v134.Type == "Rage" or string.find(v134.Description, "Mantis")) and not mobCooldown(monsterSpawners.ForestMantis1) then
+							if state.bees >= 15 and (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Mantis")) and not mobCooldown(monsterSpawners.ForestMantis1) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Mantis" or "Auto Quest: Collecting rage tokens from Mantis", "(" .. v134.Title .. ")")
 								if v131("ForestMantis1", "ForestMantis2") then
 									return
 								end
 							end
 
-							if state.bees >= 15 and (v134.Type == "Rage" or string.find(v134.Description, "Scorpion")) and not mobCooldown(monsterSpawners.RoseBush) then
+							if state.bees >= 15 and (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Scorpion")) and not mobCooldown(monsterSpawners.RoseBush) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Scorpion" or "Auto Quest: Collecting rage tokens from Scorpion", "(" .. v134.Title .. ")")
 								if v131("RoseBush", "RoseBush2") then
 									return
 								end
 							end
 
-							if (v134.Type == "Rage" or string.find(v134.Description, "Ladybug")) and (not mobCooldown(monsterSpawners.MushroomBush) or not mobCooldown(monsterSpawners["Ladybug Bush"])) then
+							if (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Ladybug")) and (not mobCooldown(monsterSpawners.MushroomBush) or not mobCooldown(monsterSpawners["Ladybug Bush"])) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Ladybug" or "Auto Quest: Collecting rage tokens from Ladybug", "(" .. v134.Title .. ")")
 								local MushroomBush = v131("MushroomBush")
 								local ladybugBush = v131("Ladybug Bush", "Rhino Bush")
@@ -59928,7 +60028,7 @@ do
 								end
 							end
 
-							if (v134.Type == "Rage" or string.find(v134.Description, "Rhino Beetle")) and (not mobCooldown(monsterSpawners["Rhino Bush"]) or not mobCooldown(monsterSpawners["Rhino Cave 1"]) or state.bees >= 5 and not mobCooldown(monsterSpawners["Rhino Cave 2"]) or state.bees >= 10 and not mobCooldown(monsterSpawners.PineappleBeetle)) then
+							if (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Rhino Beetle")) and (not mobCooldown(monsterSpawners["Rhino Bush"]) or not mobCooldown(monsterSpawners["Rhino Cave 1"]) or state.bees >= 5 and not mobCooldown(monsterSpawners["Rhino Cave 2"]) or state.bees >= 10 and not mobCooldown(monsterSpawners.PineappleBeetle)) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Rhino Beetle" or "Auto Quest: Collecting rage tokens from Rhino Beetle", "(" .. v134.Title .. ")")
 								local rhinoBush = v131("Rhino Bush", "Ladybug Bush")
 								local rhinoCave1 = v131("Rhino Cave 1")
@@ -59939,21 +60039,21 @@ do
 								end
 							end
 
-							if state.bees >= 10 and (v134.Type == "Rage" or string.find(v134.Description, "Mantis")) and not mobCooldown(monsterSpawners.PineappleMantis1) then
+							if state.bees >= 10 and (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Mantis")) and not mobCooldown(monsterSpawners.PineappleMantis1) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Mantis" or "Auto Quest: Collecting rage tokens from Mantis", "(" .. v134.Title .. ")")
 								if v131("PineappleMantis1", "PineappleBeetle") then
 									return
 								end
 							end
 
-							if state.bees >= 5 and (v134.Type == "Rage" or string.find(v134.Description, "Spider")) and not mobCooldown(monsterSpawners["Spider Cave"]) then
+							if state.bees >= 5 and (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Spider")) and not mobCooldown(monsterSpawners["Spider Cave"]) then
 								questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Spider" or "Auto Quest: Collecting rage tokens from Spider", "(" .. v134.Title .. ")")
 								if v131("Spider Cave") then
 									return
 								end
 							end
 
-							if not (not not (state.bees >= 5) and (v134.Type == "Rage" or string.find(v134.Description, "Ladybug")) and not mobCooldown(monsterSpawners["Ladybug Bush 2"])) then
+							if not (not not (state.bees >= 5) and (v134.Type == "Rage" or string.find(type(v134.Description) == "string" and v134.Description or "", "Ladybug")) and not mobCooldown(monsterSpawners["Ladybug Bush 2"])) then
 								continue
 							end
 							questData:Status(v134.Type == "Mob" and "Auto Quest: Defeating Ladybug" or "Auto Quest: Collecting rage tokens from Ladybug", "(" .. v134.Title .. ")")
@@ -64470,7 +64570,7 @@ do
 					v134()
 				end)
 
-				if not n and O ~= "return" and not string.find(O, "invalid key to 'next'", 1, true) then
+				if not n and O ~= "return" and not (type(O) == "string" and string.find(O, "invalid key to 'next'", 1, true)) then
 					task.wait()
 					logger.warn(O)
 					task.wait(1)
@@ -65816,20 +65916,25 @@ which bees and get all 3 targets if
 				planterTimersFolder.Toggle(true, true)
 
 				threads:Add("PlanterStats", function()
-					while task.wait(3) do
+					local function refreshPlanters()
 						for i = 1, 3 do
-							local text = planterTimeLeft(tracked.planters[i], true) or "Planter " .. i .. ": 0?"
+							local okT, text = pcall(planterTimeLeft, tracked.planters[i], true)
+							if not okT or type(text) ~= "string" then
+								text = "Planter " .. i .. ": 0?"
+							end
 
 							if i == 1 then
 								planter1Label.Text = text
-							elseif i ~= 2 then
-								if i == 3 then
-									planter3Label.Text = text
-								end
-							else
+							elseif i == 2 then
 								planter2Label.Text = text
+							elseif i == 3 then
+								planter3Label.Text = text
 							end
 						end
+					end
+					refreshPlanters()
+					while task.wait(2) do
+						refreshPlanters()
 					end
 				end)
 
