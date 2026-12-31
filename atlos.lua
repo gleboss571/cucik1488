@@ -6362,8 +6362,13 @@ input.questionBox = function(owner, answerYes, timeout)
 	local yesButton = answerYes and questionBox.Box.YesButton or questionBox.Box.NoButton
 	local now2 = os.clock()
 
-	while not (not questionBox.Visible or not (os.clock() - now2 < 2)) do
+	while questionBox.Visible and (os.clock() - now2) < 2 do
+		if firesignal then
+			pcall(firesignal, yesButton.MouseButton1Click)
+			pcall(firesignal, yesButton.Activated)
+		end
 		owner:pressButton(yesButton, true, true)
+		RunService.Heartbeat:Wait()
 	end
 
 	return true
@@ -6749,8 +6754,20 @@ local function findPath(from, to, useCannon, nodes, links)
 	local closedSet = {}
 	local cameFrom = {}
 	local huge3 = math.huge
+	local iters = 0
+	local maxIters = 1500
+	local hScale = (useCannon and (from - to).magnitude >= 140) and 0.35 or 1
 
-	while true do
+	local fastTransport = {
+		BluePortal = 0.25,
+		RedPortal = 0.25,
+		Slingshot = 0.30,
+		BlueCannon = 0.35,
+		YellowCannon = 0.35,
+	}
+
+	while iters < maxIters do
+		iters += 1
 		local currentNode = nil
 		local currentG = nil
 		local currentH = nil
@@ -6791,7 +6808,10 @@ local function findPath(from, to, useCannon, nodes, links)
 				local baseCost = currentG
 				local newCost
 
-				if not useCannon or link.label == "" or link.label == "Jump" or link.label == "Jump1" or link.label == "CoconutJump" or link.label == "MultiJump" or link.label == "Drop" or link.label == "Wait" or (from - to).magnitude < 180 then
+				local lbl = link.label
+				if fastTransport[lbl] then
+					newCost = baseCost + (neighborPosition - currentPosition).magnitude * fastTransport[lbl]
+				elseif not useCannon or lbl == "" or lbl == "Jump" or lbl == "Jump1" or lbl == "CoconutJump" or lbl == "MultiJump" or lbl == "Drop" or lbl == "Wait" or (from - to).magnitude < 140 then
 					newCost = baseCost + (neighborPosition - currentPosition).magnitude
 				else
 					newCost = baseCost + (neighborPosition - currentPosition).magnitude * 0.40
@@ -6799,7 +6819,7 @@ local function findPath(from, to, useCannon, nodes, links)
 
 				if not openSet[k] then
 					local v92 = newCost
-					local magnitude2 = (neighborPosition - goalPosition).magnitude
+					local magnitude2 = (neighborPosition - goalPosition).magnitude * hScale
 					openSet[k] = { v92, magnitude2, v92 + magnitude2 }
 					cameFrom[k] = { parent = currentNode, connection = link }
 				elseif newCost < openSet[k][1] then
@@ -7252,9 +7272,31 @@ do
 				local curPos = getRootPart().Position
 				local dropY = curPos.Y - waypoint.Position.Y
 				local flatDist = distanceTo(waypoint.Position, true)
+				local wantLowSpeedGlide = waypoint.Label == "" and hum.WalkSpeed < 40 and math.abs(dropY) < 6 and flatDist > 22
 
-				-- Авто-парашют/глайдер: открывается раньше (dropY > 12) и держит курс каждый кадр без кручения
-				if curState == Enum.HumanoidStateType.Freefall and dropY > 12 and flatDist > 12 and not autoGliderOpened then
+				-- 1) При WalkSpeed < 40 (< x3 хасты) на прямом ровном участке: прыжок -> моментальный парашют -> повтор после приземления
+				if wantLowSpeedGlide and not autoGliderOpened and curState ~= Enum.HumanoidStateType.Climbing then
+					if curState == Enum.HumanoidStateType.Running or curState == Enum.HumanoidStateType.Landed then
+						pcall(function()
+							if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
+								input.prepareInput()
+								input.pressKey(Enum.KeyCode.LeftShift)
+							end
+						end)
+						disableJumpRequests()
+						hum:MoveTo(waypoint.Position)
+					elseif curState == Enum.HumanoidStateType.Freefall or curState == Enum.HumanoidStateType.Jumping then
+						if localPlayer.Character and not localPlayer.Character:FindFirstChild("Glider") and not localPlayer.Character:FindFirstChild("Parachute") then
+							autoGliderOpened = true
+							pcall(function()
+								input.prepareInput()
+								input.pressKey(Enum.KeyCode.Space)
+							end)
+							hum:MoveTo(waypoint.Position)
+						end
+					end
+				-- 2) Авто-парашют/глайдер на спусках (dropY > 12)
+				elseif curState == Enum.HumanoidStateType.Freefall and dropY > 12 and flatDist > 12 and not autoGliderOpened then
 					if localPlayer.Character and not localPlayer.Character:FindFirstChild("Glider") and not localPlayer.Character:FindFirstChild("Parachute") then
 						autoGliderOpened = true
 						pcall(function()
@@ -7268,7 +7310,8 @@ do
 						hum:MoveTo(waypoint.Position)
 					end
 				elseif autoGliderOpened then
-					if dropY < 5 or flatDist < 10 or curState ~= Enum.HumanoidStateType.Freefall then
+					local shouldClose = (flatDist < 10) or (curState ~= Enum.HumanoidStateType.Freefall and curState ~= Enum.HumanoidStateType.Jumping) or (not wantLowSpeedGlide and dropY < 5)
+					if shouldClose then
 						autoGliderOpened = false
 						if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
 							pcall(function()
@@ -42751,9 +42794,15 @@ do
 
 							if rewardsPopUp.Visible then
 								local noButton = rewardsPopUp.NoButton
+								local closeT0 = os.clock()
 
-								while rewardsPopUp.Visible do
+								while rewardsPopUp.Visible and (os.clock() - closeT0) < 4 do
+									if firesignal then
+										pcall(firesignal, noButton.MouseButton1Click)
+										pcall(firesignal, noButton.Activated)
+									end
 									input:pressButton(noButton, true, true)
+									RunService.Heartbeat:Wait()
 								end
 							end
 						else
@@ -42827,9 +42876,15 @@ do
 
 							if rewardsPopUp.Visible then
 								local noButton = rewardsPopUp.NoButton
+								local closeT0 = os.clock()
 
-								while rewardsPopUp.Visible do
+								while rewardsPopUp.Visible and (os.clock() - closeT0) < 4 do
+									if firesignal then
+										pcall(firesignal, noButton.MouseButton1Click)
+										pcall(firesignal, noButton.Activated)
+									end
 									input:pressButton(noButton, true, true)
+									RunService.Heartbeat:Wait()
 								end
 							end
 						else
@@ -45230,25 +45285,41 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 		end
 	end
 
-	reportStatus = function(laststatus, lastfield)
-		if uiParts and uiParts.mainTitle then
-			local mode = "IDLE"
-			if state.honeystormUntil and os.clock() < state.honeystormUntil then
-				mode = "HONEYSTORM"
-			elseif state.killingOnWay then
-				mode = "ON-WAY"
-			elseif laststatus == 1 then
-				mode = lastfield and ("FARM: " .. tostring(lastfield)) or "FARM"
-			elseif laststatus == 2 then
-				mode = "CONVERT"
-			elseif laststatus == 3 then
-				mode = "BOSS/COMBAT"
-			end
-			local base = (uiParts.baseTitle and tostring(uiParts.baseTitle)) or "FUFLIK MACRO"
-			pcall(function()
-				uiParts.mainTitle.Text = base .. " | " .. mode
-			end)
+	local function updateHeaderTitle()
+		if not uiParts or not uiParts.mainTitle then return end
+		local mode = "IDLE"
+		if state.honeystormUntil and os.clock() < state.honeystormUntil then
+			mode = "HONEYSTORM"
+		elseif state.killingOnWay then
+			mode = "ON-WAY"
+		elseif state.lastStatus == 1 then
+			mode = (state.lastField or currentFieldName) and ("FARM: " .. tostring(state.lastField or currentFieldName)) or "FARM"
+		elseif state.lastStatus == 2 then
+			mode = "CONVERT"
+		elseif state.lastStatus == 3 then
+			mode = "BOSS/COMBAT"
+		elseif cfg.autofarm.enabled and currentFieldName then
+			mode = "FARM: " .. tostring(currentFieldName)
 		end
+		local base = (uiParts.baseTitle and tostring(uiParts.baseTitle)) or "FUFLIK MACRO"
+		pcall(function()
+			uiParts.mainTitle.Text = base .. " | " .. mode
+		end)
+	end
+
+	task.spawn(function()
+		while ScreenGui and ScreenGui.Parent do
+			if uiParts and uiParts.mainTitle then
+				updateHeaderTitle()
+			end
+			task.wait(0.4)
+		end
+	end)
+
+	reportStatus = function(laststatus, lastfield)
+		if laststatus then state.lastStatus = laststatus end
+		if lastfield then state.lastField = lastfield end
+		updateHeaderTitle()
 
 		if not (not cfg.webhook.graph and not cfg.webhook.dashboard or not discord.hourstart) then
 			if not (not laststatus or discord.laststatus == laststatus) then
@@ -56707,6 +56778,29 @@ do
 								end
 							end
 						end
+						-- Бесплатный спавн Stick Bug напрямую через SelectNPCOption (без зависающего диалога/QuestionBox)
+						if not cfg.stickbug.tickets then
+							local evFolder = ReplicatedStorage:FindFirstChild("Events")
+							local selRemote = evFolder and evFolder:FindFirstChild("SelectNPCOption")
+							if selRemote then
+								pcall(function()
+									selRemote:FireServer("StartFreeStickBugEvent")
+								end)
+								local waitSb = os.clock()
+								while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitSb < 4 do
+									RunService.Heartbeat:Wait()
+								end
+								clearClimbRamps()
+								if sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9 then
+									setTimer("Stick Bug", os.time() + 129600)
+									stickBugChallenge()
+								else
+									setTimer("Stick Bug", os.time() + 3600)
+								end
+								return
+							end
+						end
+
 						local npc = localPlayer.PlayerGui.ScreenGui.NPC
 						input:open(npc, "Stick Bug", "NPCs", stickBug)
 						local optionFrame = npc.OptionFrame
@@ -60966,19 +61060,27 @@ do
 							end
 						elseif not string.find(v134.Description, "Blue Portal") or not state.bluehq then
 							if not (not string.find(v134.Description, "Red Portal") or not (not not (state.bees >= 15) and state.redhq)) then
-								local v135, v136 = secureCall(gameApi.ToysText, localPlayer, workspace.Toys["Red Portal"])
+								state.portalRetryAt = state.portalRetryAt or {}
+								if not state.portalRetryAt.red or os.clock() >= state.portalRetryAt.red then
+									local v135, v136 = secureCall(gameApi.ToysText, localPlayer, workspace.Toys["Red Portal"])
 
-								if not (not v135 or v136 == "Red") then
-									toyUse:Do("Red Portal")
-									error("return", 0)
+									if not (not v135 or v136 == "Red") then
+										state.portalRetryAt.red = os.clock() + 15
+										toyUse:Do("Red Portal")
+										error("return", 0)
+									end
 								end
 							end
 						else
-							local v135, v136 = secureCall(gameApi.ToysText, localPlayer, workspace.Toys["Blue Portal"])
+							state.portalRetryAt = state.portalRetryAt or {}
+							if not state.portalRetryAt.blue or os.clock() >= state.portalRetryAt.blue then
+								local v135, v136 = secureCall(gameApi.ToysText, localPlayer, workspace.Toys["Blue Portal"])
 
-							if not (not v135 or v136 == "Red") then
-								toyUse:Do("Blue Portal")
-								error("return", 0)
+								if not (not v135 or v136 == "Red") then
+									state.portalRetryAt.blue = os.clock() + 15
+									toyUse:Do("Blue Portal")
+									error("return", 0)
+								end
 							end
 						end
 					end
