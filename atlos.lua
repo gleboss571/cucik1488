@@ -7744,7 +7744,7 @@ do
 
 		-- Ставим 3 стандартных TrussPart (2xHx2) вплотную в ряд (ширина 6 стадов) прямо перед персонажем
 		local ladderXZ = Vector3.new(cur.X + dir.X * 1.8, 0, cur.Z + dir.Z * 1.8)
-		local ladderH = math.clamp(math.ceil((dy + 6) / 2) * 2, 8, 220)
+		local ladderH = math.clamp(math.ceil((dy + 2) / 2) * 2, 6, 220)
 		local ladderMidY = footY + ladderH * 0.5 - 1.0
 
 		for _, offset in ipairs({ -2, 0, 2 }) do
@@ -7764,37 +7764,40 @@ do
 			table.insert(climbRamps, ladder)
 		end
 
-		-- Верхняя площадка сразу за верхом лестницы + мостик до цели
-		local topStart = Vector3.new(ladderXZ.X + dir.X * 1.5, targetTopY - 0.5, ladderXZ.Z + dir.Z * 1.5)
+		-- Верхняя площадка и мостик: на время подъёма CanCollide = false, чтобы персонаж НИКОГДА не бился об них головой!
+		local topParts = {}
+		local topEdge = Vector3.new(ladderXZ.X + dir.X * 1.2, targetTopY - 0.5, ladderXZ.Z + dir.Z * 1.2)
 		local topPad = Instance.new("Part")
 		topPad.Name = "InvisibleLadderTopPad"
 		topPad.Anchored = true
-		topPad.CanCollide = true
+		topPad.CanCollide = false
 		topPad.CanQuery = false
 		topPad.CanTouch = false
 		topPad.CastShadow = false
 		topPad.Transparency = 1
 		topPad.Size = Vector3.new(12, 1, 12)
-		topPad.CFrame = CFrame.new(topStart + dir * 5)
+		topPad.CFrame = CFrame.lookAt(topEdge + dir * 6, topEdge + dir * 12)
 		topPad.Parent = getNavRampFolder()
 		table.insert(climbRamps, topPad)
+		table.insert(topParts, topPad)
 
 		local topEnd = Vector3.new(targetPos.X, targetTopY - 0.5, targetPos.Z)
-		local topDiff = topEnd - topStart
+		local topDiff = topEnd - topEdge
 		local topLen = topDiff.Magnitude
 		if topLen >= 2 and topLen <= 220 then
 			local bridge = Instance.new("Part")
 			bridge.Name = "InvisibleLadderBridge"
 			bridge.Anchored = true
-			bridge.CanCollide = true
+			bridge.CanCollide = false
 			bridge.CanQuery = false
 			bridge.CanTouch = false
 			bridge.CastShadow = false
 			bridge.Transparency = 1
-			bridge.Size = Vector3.new(12, 1, topLen + 8)
-			bridge.CFrame = CFrame.lookAt((topStart + topEnd) * 0.5, topEnd)
+			bridge.Size = Vector3.new(12, 1, topLen + 2)
+			bridge.CFrame = CFrame.lookAt((topEdge + topEnd) * 0.5, topEnd)
 			bridge.Parent = getNavRampFolder()
 			table.insert(climbRamps, bridge)
+			table.insert(topParts, bridge)
 		end
 
 		-- Поднимаемся по лестнице: тянем MoveTo на 14 стадов сквозь лестницу вперёд, при необходимости 1 прыжок для зацепа
@@ -7806,7 +7809,7 @@ do
 			rp = getRootPart()
 			hum = getHumanoid()
 			if not rp or not hum or hum.Health <= 0 then break end
-			if rp.Position.Y >= targetTopY + 0.5 then
+			if getFootY(rp, hum) >= targetTopY - 0.3 then
 				break
 			end
 			hum:MoveTo(climbTarget)
@@ -7817,6 +7820,13 @@ do
 				hum.Jump = true
 			end
 			RunService.Heartbeat:Wait()
+		end
+
+		-- Ноги уже выше верха лестницы -> включаем коллизию верхней площадки и мостика под ногами!
+		for _, p in ipairs(topParts) do
+			if p and p.Parent then
+				p.CanCollide = true
+			end
 		end
 
 		-- Переходим по верхнему мостику на целевую точку
@@ -57058,6 +57068,117 @@ farmPuffshroom = function(v119)
 	error("return", 0)
 end
 
+local function lootStickBugField(fieldObj, maxSec)
+	if not fieldObj then
+		return
+	end
+	if state.platform then
+		state.platform.CanCollide = false
+		state.platform.Position = Vector3.new(0, -500, 0)
+	end
+	clearClimbRamps()
+	setField(fieldObj.Name)
+
+	local fPos = fieldObj.Position
+	local halfX = fieldObj.Size.X * 0.5 + 18
+	local halfZ = fieldObj.Size.Z * 0.5 + 18
+	local lootLimit = maxSec or 10
+
+	-- Даём упасть с платформы и заспавниться токенам
+	task.wait(0.8)
+
+	local rp = getRootPart()
+	if rp and (math.abs(rp.Position.X - fPos.X) > halfX or math.abs(rp.Position.Z - fPos.Z) > halfZ) then
+		pcall(goToField)
+	end
+
+	local startT = os.clock()
+	local lastFoundT = os.clock()
+	local visited = {}
+
+	local function findNextLootToken()
+		local bestLink, bestLinkD = nil, math.huge
+		local bestTok, bestTokD = nil, math.huge
+		local col = workspace:FindFirstChild("Collectibles")
+		if col then
+			for _, part in ipairs(col:GetChildren()) do
+				if part:IsA("BasePart") and part.Parent and part.Transparency < 0.75 and (not visited[part] or os.clock() - visited[part] > 1.8) then
+					local p = part.Position
+					if math.abs(p.X - fPos.X) <= halfX and math.abs(p.Z - fPos.Z) <= halfZ and math.abs(p.Y - fPos.Y) < 18 then
+						local d = distanceTo(p, true)
+						local fd = part:FindFirstChild("FrontDecal")
+						local tex = fd and fd.Texture or ""
+						if string.find(tex, "1629547638", 1, true) then
+							if d < bestLinkD then
+								bestLinkD = d
+								bestLink = part
+							end
+						elseif d < bestTokD then
+							bestTokD = d
+							bestTok = part
+						end
+					end
+				end
+			end
+		end
+		if bestLink then return bestLink end
+		if bestTok then return bestTok end
+		-- Фоллбэк для режима Hide Tokens (через tracked.tokenlink / tracked.tokens)
+		for _, tbl in ipairs({ tracked.tokenlink, tracked.tokens }) do
+			for k in pairs(tbl) do
+				local p = k and k.Position
+				if p and (not visited[k] or os.clock() - visited[k] > 1.8) then
+					if math.abs(p.X - fPos.X) <= halfX and math.abs(p.Z - fPos.Z) <= halfZ and math.abs(p.Y - fPos.Y) < 18 then
+						local d = distanceTo(p, true)
+						if d < bestTokD then
+							bestTokD = d
+							bestTok = k
+						end
+					end
+				end
+			end
+		end
+		return bestTok
+	end
+
+	while os.clock() - startT < lootLimit do
+		local hum = getHumanoid()
+		local curRp = getRootPart()
+		if not hum or not curRp or hum.Health <= 0 then
+			break
+		end
+		local tok = findNextLootToken()
+		if not tok then
+			if os.clock() - startT >= 2.8 and os.clock() - lastFoundT >= 1.5 then
+				break
+			end
+			RunService.Heartbeat:Wait()
+			continue
+		end
+
+		lastFoundT = os.clock()
+		visited[tok] = os.clock()
+		local tokPos = tok.Position
+		if cfg.vars.movement == "Tween" then
+			pcall(tweenTo, tokPos + Vector3.new(0, 2, 0))
+		else
+			local tMove = os.clock()
+			while os.clock() - tMove < 1.35 and os.clock() - startT < lootLimit do
+				if typeof(tok) == "Instance" and (not tok.Parent or tok.Transparency >= 0.75) then
+					break
+				end
+				if distanceTo(tokPos, true) < 3.5 then
+					break
+				end
+				hum = getHumanoid()
+				if not hum or hum.Health <= 0 then break end
+				hum:MoveTo(Vector3.new(tokPos.X, getRootPart().Position.Y, tokPos.Z))
+				RunService.Heartbeat:Wait()
+			end
+		end
+	end
+end
+
 local function destroyTotems()
 	-- Дополнительно сканируем workspace.Particles на случай, если тотем появился до включения Auto Stick Bug
 	local particles = workspace:FindFirstChild("Particles")
@@ -57118,27 +57239,9 @@ local function destroyTotems()
 					end
 				end
 
-				-- Ждём падения токенов с тотема и активно собираем их
+				-- Ждём падения токенов с тотема и активно собираем их напрямую из workspace.Collectibles
 				if cfg.stickbug.loot then
-					task.wait(0.8)
-					local now2 = os.clock()
-					local lastSawToken = os.clock()
-
-					while os.clock() - now2 < 8 do
-						if not RunService.Heartbeat:Wait() then
-							break
-						end
-						if getFieldAt(getRootPart().Position) ~= currentField then
-							pcall(goToField)
-						end
-						local hasLoot = pickTarget({ loot = true, loot2 = true })
-						if hasLoot then
-							lastSawToken = os.clock()
-						elseif os.clock() - now2 >= 2.2 and os.clock() - lastSawToken >= 1.5 then
-							break
-						end
-						farmStep({ loot = true, loot2 = true, ignoreflower = true })
-					end
+					lootStickBugField(field, 8)
 				end
 			end
 		end
@@ -57391,6 +57494,7 @@ do
 					end
 
 					if match and match ~= label then
+						local oldFieldObj = currentField
 						local now2 = os.clock()
 
 						while not localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now2 < 1.2 do
@@ -57403,33 +57507,19 @@ do
 							RunService.Heartbeat:Wait()
 						end
 
-						if cfg.stickbug.loot then
-							v123 = true
+						if cfg.stickbug.loot and oldFieldObj then
+							-- Передаём старое поле в основной цикл для синхронного лута без гонки потоков
+							v123 = oldFieldObj
 							if platform then
 								platform.CanCollide = false
 								platform.Position = Vector3.new(0, -500, 0)
 							end
 							clearClimbRamps()
-							local lootOptions = { loot = true, loot2 = true }
-							local now4 = os.clock()
-							local lastSeen = os.clock()
-							-- Даём 1.0с упасть с платформы и заспавниться токенам Стик Бага, затем лутаем (не выходим раньше 2.5с)
-							task.wait(1.0)
-
-							while os.clock() - now4 < 10 do
-								if pickTarget(lootOptions) then
-									lastSeen = os.clock()
-								elseif os.clock() - now4 >= 2.8 and os.clock() - lastSeen >= 1.5 then
-									break
-								end
+							local waitLoot = os.clock()
+							while v123 and os.clock() - waitLoot < 12 do
 								RunService.Heartbeat:Wait()
 							end
-
 							v123 = nil
-						end
-
-						if not (not (os.clock() - now2 < 4) or cfg.vars.movement ~= "Tween") then
-							task.wait(4 - (os.clock() - now2))
 						end
 
 						label = match
@@ -57443,6 +57533,14 @@ do
 			while label do
 				if not RunService.Heartbeat:Wait() then
 					break
+				end
+
+				-- Синхронный сбор лута сразу после улёта Стик Бага со старого поля (до перехода на новое)
+				if v123 then
+					local fieldToLoot = v123
+					lootStickBugField(fieldToLoot, 10)
+					v123 = nil
+					continue
 				end
 
 				if cfg.stickbug.totem then
@@ -57609,23 +57707,7 @@ do
 
 			-- Финальный сбор лута после окончания Stick Bug Challenge
 			if cfg.stickbug.loot and currentField then
-				task.wait(1.0)
-				local lootEnd = os.clock()
-				local lastSeenEnd = os.clock()
-				while os.clock() - lootEnd < 10 do
-					if not RunService.Heartbeat:Wait() then
-						break
-					end
-					if getFieldAt(getRootPart().Position) ~= currentField then
-						pcall(goToField)
-					end
-					if pickTarget({ loot = true, loot2 = true }) then
-						lastSeenEnd = os.clock()
-					elseif os.clock() - lootEnd >= 3.0 and os.clock() - lastSeenEnd >= 1.8 then
-						break
-					end
-					farmStep({ loot = true, loot2 = true, ignoreflower = true })
-				end
+				lootStickBugField(currentField, 10)
 			end
 		end
 	end
