@@ -1040,6 +1040,14 @@ stopMovement = function()
 		if state.tweennoclip then
 			state.tweennoclip:Disconnect()
 			state.tweennoclip = nil
+			local char = localPlayer.Character
+			if char then
+				for _, part in ipairs(char:GetDescendants()) do
+					if part:IsA("BasePart") and (part.Name == "HumanoidRootPart" or part.Name == "UpperTorso" or part.Name == "LowerTorso" or part.Name == "Torso" or part.Name == "Head") then
+						part.CanCollide = true
+					end
+				end
+			end
 		end
 
 		if cfg.vars.movement == "Tween" then
@@ -59022,6 +59030,7 @@ do
 					else
 						local vector2 = Vector3.new(-258, 116, 483)
 						local platform = state.platform
+						local platSize = Vector3.new(vector.X + 40, 2, vector.Z + 40)
 
 						if not platform then
 							platform = Instance.new("Part")
@@ -59029,13 +59038,36 @@ do
 							platform.Anchored = true
 							platform.CanCollide = true
 							platform.Transparency = 1
-							platform.Size = vector + Vector3.new(20, 1, 20)
+							platform.Size = platSize
 							platform.Position = vector2
 							platform.Parent = workspace
 						else
 							platform.Orientation = Vector3.new(0, 0, 0)
-							platform.Size = vector + Vector3.new(20, 1, 20)
+							platform.Size = platSize
+							platform.CanCollide = true
 							platform.Position = vector2
+						end
+
+						local function landOnCrabPlatform()
+							local targetTop = vector2 + Vector3.new(0, 4.5, 0)
+							pcall(tweenTo, targetTop, true)
+							local char = localPlayer.Character
+							local rp = getRootPart()
+							local hum = getHumanoid()
+							if char then
+								for _, part in ipairs(char:GetDescendants()) do
+									if part:IsA("BasePart") and (part.Name == "HumanoidRootPart" or part.Name == "UpperTorso" or part.Name == "LowerTorso" or part.Name == "Torso" or part.Name == "Head") then
+										part.CanCollide = true
+									end
+								end
+							end
+							if rp then
+								rp.AssemblyLinearVelocity = Vector3.zero
+								rp.CFrame = CFrame.new(targetTop)
+							end
+							if hum and hum.Health > 0 then
+								hum:ChangeState(Enum.HumanoidStateType.Running)
+							end
 						end
 
 						if cfg.vars.movement == "Tween" then
@@ -59045,8 +59077,8 @@ do
 							end
 							goTo(vector2 + Vector3.new(0, 10, 0), "Crab Platform")
 						else
-							-- В Walk Mode залетаем на платформу над крабом через tweenTo, чтобы не застревать и не падать к крабу
-							pcall(tweenTo, vector2 + Vector3.new(0, 6, 0), true)
+							-- В Walk Mode залетаем на платформу над крабом через tweenTo и возвращаем коллизию, чтобы стоять на месте и не падать
+							landOnCrabPlatform()
 						end
 						local now, v131 = os.clock()
 
@@ -59081,8 +59113,8 @@ do
 							local ok2, result = pcall(function()
 								local y = vector2.Y
 
-								if math.abs(getRootPart().Position.Y - y) > 10 then
-									pcall(tweenTo, vector2 + Vector3.new(0, 6, 0), true)
+								if getRootPart().Position.Y < y - 3 or distanceTo(vector2, true) > 45 then
+									landOnCrabPlatform()
 								end
 
 								local coconutCrab = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Coconut Crab"]
