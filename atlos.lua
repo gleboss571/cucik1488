@@ -1614,7 +1614,7 @@ do
 		end
 	end))
 
-	local title = _G.title and string.find(string.lower(_G.title), "atlas") and not string.find(string.lower(_G.title), "pre") and not string.find(string.lower(_G.title), "paid") and _G.title or "deobfuscated by skynex - .gg/syncrypt"
+	local title = _G.title and string.find(string.lower(_G.title), "atlas") and not string.find(string.lower(_G.title), "pre") and not string.find(string.lower(_G.title), "paid") and _G.title or "FUFLIK MACRO"
 	local uicolor = _G.uicolor and _G.uicolor or Color3.fromRGB(41, 74, 122)
 	local isDesktop = ScreenGui.AbsoluteSize.X >= 850 and ScreenGui.AbsoluteSize.Y >= 500
 
@@ -52522,7 +52522,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 											local questTask = quest.Tasks[k]
 											local entry = {}
 
-											if not (questTask.Type ~= "Collect Tokens" or not string.find(questTask.Tag, "Planter")) then
+											if not (questTask.Type ~= "Collect Tokens" or type(questTask.Tag) ~= "string" or not string.find(questTask.Tag, "Planter")) then
 												entry.Type = "Planter Tokens"
 											elseif questTask.Type ~= "Collect Items" or questTask.Source ~= "Planter" then
 												if questTask.Type == "Collect Nectar" then
@@ -52766,7 +52766,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 												local questTask = quest.Tasks[k]
 												local entry = {}
 
-												if not (questTask.Type ~= "Collect Tokens" or not string.find(questTask.Tag, "Planter")) then
+												if not (questTask.Type ~= "Collect Tokens" or type(questTask.Tag) ~= "string" or not string.find(questTask.Tag, "Planter")) then
 													entry.Type = "Planter Tokens"
 												elseif questTask.Type ~= "Collect Items" or questTask.Source ~= "Planter" then
 													if questTask.Type == "Collect Nectar" then
@@ -57780,6 +57780,24 @@ do
 					logger.log("Killing Tunnel Bear")
 					local vector2 = Vector3.new(403, 7, -37)
 					goTo(vector2, "Tunnel Bear")
+					pcall(function()
+						waitForLanding()
+						local forwardTarget = vector2 + Vector3.new(60, 0, 0)
+						getHumanoid():MoveTo(forwardTarget)
+						task.wait(0.1)
+						input.prepareInput()
+						input.pressKey(Enum.KeyCode.Space, true)
+						task.wait(0.25)
+						getHumanoid():MoveTo(forwardTarget)
+						input.prepareInput()
+						input.pressKey(Enum.KeyCode.Space)
+						task.wait(0.75)
+						if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.Space)
+						end
+						waitForLanding()
+					end)
 					local now = os.clock()
 					local v131 = nil
 					local v132 = nil
