@@ -1029,18 +1029,20 @@ stopMovement = function()
 
 		if cfg.vars.movement ~= "Tween" then
 			state.break1 = true
-		else
-			for _, child in ipairs(rootPart:GetChildren()) do
-				if child.ClassName == "AlignPosition" or child.ClassName == "AlignOrientation" then
-					child:Destroy()
-				end
-			end
+		end
 
-			if state.tweennoclip then
-				state.tweennoclip:Disconnect()
-				state.tweennoclip = nil
+		for _, child in ipairs(rootPart:GetChildren()) do
+			if child.ClassName == "AlignPosition" or child.ClassName == "AlignOrientation" then
+				child:Destroy()
 			end
+		end
 
+		if state.tweennoclip then
+			state.tweennoclip:Disconnect()
+			state.tweennoclip = nil
+		end
+
+		if cfg.vars.movement == "Tween" then
 			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 		end
 
@@ -57119,11 +57121,19 @@ local function stopStickBugHover()
 		pcall(function() sbHoverOri:Destroy() end)
 		sbHoverOri = nil
 	end
-	stopMovement()
+	local rp = getRootPart()
+	if rp then
+		for _, child in ipairs(rp:GetChildren()) do
+			if child.Name == "__SBHoverPos" or child.Name == "__SBHoverOri" or child.ClassName == "AlignPosition" or child.ClassName == "AlignOrientation" then
+				pcall(function() child:Destroy() end)
+			end
+		end
+	end
 	local hum = getHumanoid()
 	if hum and hum.Health > 0 then
-		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
 	end
+	stopMovement()
 end
 
 local function updateStickBugHover(targetPos)
@@ -57547,7 +57557,7 @@ do
 			clearClimbRamps()
 
 			-- Держимся плавно и высоко над полем (один постоянный AlignPosition — без рывков, лагов и улёта в небо)
-			local hoverY = position.Y + 34
+			local hoverY = position.Y + 46
 			updateStickBugHover(Vector3.new(position.X, hoverY, position.Z))
 
 			threads:Cancel("stickbugfield")
@@ -57651,8 +57661,8 @@ do
 					end
 
 					if not v123 and not v126 then
-						-- Высота строго выше Стик Бага, но без улёта в небо при его прыжках (34 стада над полем)
-						local safeY = position.Y + 34
+						-- Высота уверенно выше Стик Бага, без улёта в небо при его прыжках (46 стадов над полем)
+						local safeY = position.Y + 46
 						local baseCenter = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position or position
 						local targetStand
 						if cfg.stickbug.circle then
@@ -65060,6 +65070,7 @@ do
 			end
 		else
 			threads:Cancel("Autofarm")
+			threads:Cancel("stickbugfield")
 			stopMovement()
 		end
 
