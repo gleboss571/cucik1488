@@ -57410,7 +57410,12 @@ do
 
 				if not ok then
 					local now = os.time()
-					ok = getTimer("Stick Bug") < now
+					local sbTimer = getTimer("Stick Bug")
+					ok = sbTimer and sbTimer < now
+					if not ok and (not state.lastSbCdLog or os.clock() - state.lastSbCdLog >= 30) then
+						state.lastSbCdLog = os.clock()
+						logger.log("Stick Bug spawn on cooldown:", formatTime(math.max(0, sbTimer - now)))
+					end
 				end
 
 				if ok then
@@ -57432,10 +57437,11 @@ do
 						reportStatus(3)
 						logger.log("Doing Stick Bug Challenge")
 						local stickBug = workspace.NPCs["Stick Bug"]
+						stopStickBugHover()
 						if cfg.vars.movement == "Tween" then
 							goTo(stickBug.Platform.Position, "Stick Bug")
 						else
-							-- Подходим пешком к Strawberry Field (под горой Stick Bug), затем поднимаемся по невидимой лестнице (TrussPart)
+							-- Подходим к Strawberry Field, затем поднимаемся на гриб к Stick Bug (при недолёте — аккуратный tweenTo)
 							if distanceTo(stickBug.Platform.Position, true) > 130 then
 								setField("Strawberry Field")
 								pcall(goToField)
@@ -57443,12 +57449,10 @@ do
 							climbWithLadder(stickBug.Platform.Position, "Stick Bug", false)
 							local sbDy = stickBug.Platform.Position.Y - (getRootPart() and getRootPart().Position.Y or 0)
 							if sbDy > 6 then
-								logger.warn(string.format("Stick Bug ladder short (dy=%.1f), retrying via Pine Tree", sbDy))
-								setField("Pine Tree Forest")
-								pcall(goToField)
-								climbWithLadder(stickBug.Platform.Position, "Stick Bug", false)
+								logger.log("Stick Bug ladder short, flying to NPC platform")
+								pcall(tweenTo, stickBug.Platform.Position + Vector3.new(0, 4, 0), true)
 								sbDy = stickBug.Platform.Position.Y - (getRootPart() and getRootPart().Position.Y or 0)
-								if sbDy > 6 then
+								if sbDy > 8 then
 									logger.warn(string.format("Stick Bug unreachable (dy=%.1f), retry in 1h", sbDy))
 									clearClimbRamps()
 									setTimer("Stick Bug", os.time() + 3600)
