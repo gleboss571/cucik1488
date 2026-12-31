@@ -1258,11 +1258,33 @@ local function saveConfig(cacheOnly)
 	end
 end
 
+local cachedInBSSGroup = nil
+local function isInBSSGroup()
+	if cachedInBSSGroup == true then
+		return true
+	end
+	local ok, res = pcall(function()
+		return localPlayer:IsInGroup(3982592)
+	end)
+	if ok then
+		cachedInBSSGroup = res == true
+		return cachedInBSSGroup
+	end
+	-- При временном таймауте Roblox HTTP не крашим скрипт и не сбрасываем сохранённые свитчи
+	return cachedInBSSGroup ~= false
+end
+
 local function waitForLanding()
 	local now = os.clock()
 
 	while true do
-		if getHumanoid().Jump then
+		local hum = getHumanoid()
+		local char = localPlayer.Character
+		if not hum or not char or hum.Health <= 0 then
+			break
+		end
+
+		if hum.Jump then
 			if os.clock() - now < 4 then
 				RunService.Heartbeat:Wait()
 				continue
@@ -1270,19 +1292,20 @@ local function waitForLanding()
 			break
 		end
 
-		if getHumanoid():GetState() == Enum.HumanoidStateType.Freefall then
+		local st = hum:GetState()
+		if st == Enum.HumanoidStateType.Freefall then
 			if os.clock() - now < 4 then
 				RunService.Heartbeat:Wait()
 				continue
 			end
 			break
-		elseif getHumanoid():GetState() == Enum.HumanoidStateType.Landed then
+		elseif st == Enum.HumanoidStateType.Landed then
 			if os.clock() - now < 4 then
 				RunService.Heartbeat:Wait()
 				continue
 			end
 			break
-		elseif localPlayer.Character:FindFirstChild("Glider") then
+		elseif char:FindFirstChild("Glider") or char:FindFirstChild("Parachute") then
 			if os.clock() - now < 4 then
 				RunService.Heartbeat:Wait()
 				continue
@@ -1311,12 +1334,15 @@ local function disableJumpRequests()
 end
 
 local function distanceTo(target, flat)
-	local position = getRootPart().Position
+	local rp = getRootPart()
+	if not rp or not target then
+		return math.huge
+	end
+	local position = rp.Position
 	local vector = flat
 
 	if vector then
-		local z = target.Z
-		vector = Vector3.new(target.X, getRootPart().Position.Y, z)
+		vector = Vector3.new(target.X, position.Y, target.Z)
 	end
 
 	return (position - (vector or target)).magnitude
@@ -2654,7 +2680,7 @@ do
 						configTable[configKey] = false
 						saveConfig()
 					elseif not options or not options.Cannon or cfg.vars.movement ~= "Walk" or cfg.vars.cannon then
-						if not options or not options.Group or localPlayer:IsInGroup(3982592) then
+						if not options or not options.Group or isInBSSGroup() then
 							isOn = true
 							switch.Text = utf8.char(10003)
 
@@ -2682,7 +2708,7 @@ do
 						ui.Notify(text, "Face fires must be enabled")
 					elseif not isOn and options and options.Cannon and cfg.vars.movement == "Walk" and not cfg.vars.cannon then
 						ui.Notify(text, "You must enable the red cannon")
-					elseif not isOn and options and options.Group and not localPlayer:IsInGroup(3982592) then
+					elseif not isOn and options and options.Group and not isInBSSGroup() then
 						ui.Notify(text, "You must join the bss group")
 					elseif not isOn and options and options.Bee and not cfg.hive.bee then
 						ui.Notify(text, "No bee selected")
@@ -5445,53 +5471,76 @@ do
 		end
 	end
 
+	local function registerPlanterBulb(child)
+		if not child or child.Name ~= "PlanterBulb" or not child.Parent then
+			return
+		end
+		for _, existing in ipairs(tracked.planters) do
+			if existing.bulb == child then
+				return
+			end
+		end
+		local guiAttach = child:FindFirstChild("Gui Attach") or child:WaitForChild("Gui Attach", 3)
+		if not guiAttach or not child.Parent then
+			return
+		end
+		local pGui = guiAttach:FindFirstChild("Planter Gui") or guiAttach:WaitForChild("Planter Gui", 3)
+		local bar = pGui and pGui:FindFirstChild("Bar")
+		local textLabel = bar and bar:FindFirstChild("TextLabel")
+		local growth = child:FindFirstChild("GrowthPercent")
+		local field = getFieldAt(child.Position)
+		if not textLabel or not growth or not field then
+			return
+		end
+		local pName = string.match(textLabel.Text, "(.+)%s%(")
+		if not pName then
+			return
+		end
+		for _, existing in ipairs(tracked.planters) do
+			if existing.bulb == child or (existing.name == pName and existing.field == field.Name) then
+				return
+			end
+		end
+		table.insert(tracked.planters, {
+			bulb = child,
+			field = field.Name,
+			position = child.Position,
+			name = pName,
+			puffshrooms = child:FindFirstChild("PuffshroomSpores"),
+			percent = growth,
+			textLabel = textLabel,
+			lastPct = growth.Value,
+			lastPctAt = os.clock(),
+		})
+	end
+
 	connections:Add("planters", workspace.Planters.ChildAdded:Connect(function(child)
 		if child.Name == "PlanterBulb" then
-			if child:FindFirstChild("Gui Attach") then
-				local textLabel = child["Gui Attach"]["Planter Gui"].Bar.TextLabel
-
-				table.insert(tracked.planters, {
-					field = getFieldAt(child.Position).Name,
-					position = child.Position,
-					name = string.match(textLabel.Text, "(.+)%s%("),
-					puffshrooms = child.PuffshroomSpores,
-					percent = child.GrowthPercent,
-					textLabel = textLabel,
-				})
-			end
+			task.spawn(registerPlanterBulb, child)
 		end
 	end))
 
 	connections:Add("planters2", workspace.Planters.ChildRemoved:Connect(function(child)
 		if child.Name == "PlanterBulb" then
-			if child:FindFirstChild("Gui Attach") then
-				local planterName = string.match(child["Gui Attach"]["Planter Gui"].Bar.TextLabel.Text, "(.+)%s%(")
+			local planterName = nil
+			local ga = child:FindFirstChild("Gui Attach")
+			if ga and ga:FindFirstChild("Planter Gui") and ga["Planter Gui"]:FindFirstChild("Bar") and ga["Planter Gui"].Bar:FindFirstChild("TextLabel") then
+				planterName = string.match(ga["Planter Gui"].Bar.TextLabel.Text, "(.+)%s%(")
+			end
 
-				for i, planter in ipairs(tracked.planters) do
-					if planter.name == planterName then
-						table.remove(tracked.planters, i)
-						break
-					end
+			for i = #tracked.planters, 1, -1 do
+				local planter = tracked.planters[i]
+				if planter.bulb == child or (planterName and planter.name == planterName) then
+					table.remove(tracked.planters, i)
+					break
 				end
 			end
 		end
 	end))
 
 	for _, child in ipairs(workspace.Planters:GetChildren()) do
-		if not (child.Name ~= "PlanterBulb" or not child:FindFirstChild("Gui Attach")) then
-			local textLabel = child["Gui Attach"]["Planter Gui"].Bar.TextLabel
-			local field = getFieldAt(child.Position)
-
-			if field then
-				table.insert(tracked.planters, {
-					field = field.Name,
-					position = child.Position,
-					name = string.match(textLabel.Text, "(.+)%s%("),
-					puffshrooms = child.PuffshroomSpores,
-					percent = child.GrowthPercent,
-					textLabel = textLabel,
-				})
-			end
+		if child.Name == "PlanterBulb" then
+			registerPlanterBulb(child)
 		end
 	end
 
@@ -6644,11 +6693,20 @@ local function planterTimeLeft(planter, withName, v67)
 		end
 	end
 
+	local curPct = planter.percent and planter.percent.Value or 0
+	if planter.lastPct ~= curPct then
+		planter.lastPct = curPct
+		planter.lastPctAt = os.clock()
+	elseif not planter.lastPctAt then
+		planter.lastPctAt = os.clock()
+	end
+	local sinceTick = math.min(math.max(0, os.clock() - planter.lastPctAt), 30)
+
 	if not holdForReward and not (cfg.planters.method ~= "Nectar" or not cfg.planters.nectar.harvestaftertime or not planterInfo[planter.name]) then
-		local remainingHours = cfg.planters.nectar.timetoharvest - planter.percent.Value * planterInfo[planter.name]
+		local remainingHours = cfg.planters.nectar.timetoharvest - curPct * planterInfo[planter.name]
 
 		if not (remainingHours < 0) then
-			harvestSeconds = remainingHours * 3600
+			harvestSeconds = math.max(0, remainingHours * 3600 - sinceTick)
 		else
 			harvestSeconds = 0
 		end
@@ -6667,10 +6725,32 @@ local function planterTimeLeft(planter, withName, v67)
 
 	if not harvestSeconds then
 		if not withName then
-			return math.floor(planter.percent.Value * 100) .. "%"
+			return math.floor(curPct * 100) .. "%"
+		end
+		local totalHours = planterInfo[planter.name]
+		local pctStr = math.floor(curPct * 100) .. "%"
+		if type(totalHours) == "number" and curPct < 1 then
+			local growthMult = 1
+			local pData = planterInfo.planters and planterInfo.planters[planter.name]
+			if pData and pData.GrowthFields and pData.GrowthFields[planter.field] then
+				growthMult = pData.GrowthFields[planter.field]
+			end
+			local remSec = math.max(0, ((1 - curPct) * totalHours * 3600) / growthMult - sinceTick)
+			local etaStr
+			if remSec >= 3600 then
+				etaStr = string.format("%02i:%02i:%02i", math.floor(remSec / 3600), math.floor(remSec / 60 % 60), math.floor(remSec % 60))
+			elseif remSec >= 60 then
+				etaStr = string.format("%02i:%02i", math.floor(remSec / 60), math.floor(remSec % 60))
+			else
+				etaStr = math.floor(remSec) .. "s"
+			end
+			return string.format("%s: %s | %s (%s)", planter.name, pctStr, etaStr, planter.field)
 		end
 		local fieldSuffix = " (" .. planter.field .. ")"
-		return string.gsub(string.gsub(planter.textLabel.Text, " %(", ": "), "%)", "") .. fieldSuffix
+		if planter.textLabel and planter.textLabel.Parent then
+			return string.gsub(string.gsub(planter.textLabel.Text, " %(", ": "), "%)", "") .. fieldSuffix
+		end
+		return string.format("%s: %s%s", planter.name, pctStr, fieldSuffix)
 	end
 
 	local timeText
@@ -6720,15 +6800,21 @@ local function findPath(from, to, useCannon, nodes, links)
 	raycastParams.FilterType = Enum.RaycastFilterType.Include
 
 	local fallbackStartNode = nil
-	local fallbackStartDist = 24
+	local fallbackStartDist = 45
+	local fallbackAnyNode = nil
+	local fallbackAnyDist = 45
 
 	for k, nodePosition in pairs(nodePositions) do
 		local magnitude = (from - nodePosition).magnitude
 		local magnitude2 = (to - nodePosition).magnitude
 
-		if magnitude < fallbackStartDist then
+		if magnitude < fallbackStartDist and math.abs(nodePosition.Y - from.Y) <= 10 then
 			fallbackStartDist = magnitude
 			fallbackStartNode = k
+		end
+		if magnitude < fallbackAnyDist and math.abs(nodePosition.Y - from.Y) <= 25 then
+			fallbackAnyDist = magnitude
+			fallbackAnyNode = k
 		end
 
 		if not (not (magnitude < huge) or not (magnitude < 100) or workspace:Raycast(from, nodePosition - from, raycastParams)) then
@@ -6743,7 +6829,7 @@ local function findPath(from, to, useCannon, nodes, links)
 	end
 
 	if not startNode then
-		startNode = fallbackStartNode
+		startNode = fallbackStartNode or fallbackAnyNode
 	end
 
 	if not startNode or not goalNode then
@@ -7048,25 +7134,38 @@ local useToyAt
 
 useToyAt = function(toyName, expectedPrompt, retried)
 	local toy = workspace.Toys[toyName]
+	if not toy or not toy:FindFirstChild("Platform") then
+		error("return", 0)
+	end
 
-	if not (distanceTo(toy.Platform.Position) < 12) then
+	if not (distanceTo(toy.Platform.Position) < 8) then
 		if not retried then
-			walkTo(toy.Platform.Position, true, 8)
+			walkTo(toy.Platform.Position, true, 4)
 			useToyAt(toyName, expectedPrompt, true)
 		else
-			task.wait(0.5)
+			task.wait(0.35)
 			error("return", 0)
 		end
-	elseif input:pressActivateButton() ~= expectedPrompt then
-		-- Не выключаем "Use Red Cannon" из-за промаха промпта на порталах/рогатке/других пушках
-		if toyName == "Red Cannon" then
-			logger.warn("Red Cannon prompt mismatch, retrying later")
-		end
-		task.wait(0.25)
-		error("return", 0)
 	else
-		secureCall(gameApi.Toys, localPlayer, toy)
-		task.wait(toyName == "Red Cannon" and 0.1 or 1)
+		local matched = input:pressActivateButton() == expectedPrompt
+		if not matched then
+			local tWait = os.clock()
+			while not matched and os.clock() - tWait < 0.35 do
+				RunService.Heartbeat:Wait()
+				matched = input:pressActivateButton() == expectedPrompt
+			end
+		end
+		if not matched then
+			-- Не выключаем "Use Red Cannon" из-за промаха промпта на порталах/рогатке/других пушках
+			if toyName == "Red Cannon" then
+				logger.warn("Red Cannon prompt mismatch, retrying later")
+			end
+			task.wait(0.2)
+			error("return", 0)
+		else
+			secureCall(gameApi.Toys, localPlayer, toy)
+			task.wait(toyName == "Red Cannon" and 0.1 or 0.85)
+		end
 	end
 end
 
@@ -7204,7 +7303,7 @@ do
 		local cannon = cfg.vars.cannon
 		local path = findPath(getRootPart().Position, to, cannon)
 
-		if not path and to.Y - getRootPart().Position.Y > 25 and workspace.Toys:FindFirstChild("Red Cannon") and distanceTo(workspace.Toys["Red Cannon"].Platform.Position, true) < 180 then
+		if not path and cfg.vars.cannon and (not state.bees or state.bees >= 25) and to.Y - getRootPart().Position.Y > 25 and workspace.Toys:FindFirstChild("Red Cannon") and distanceTo(workspace.Toys["Red Cannon"].Platform.Position, true) < 40 then
 			logger.log("No path -> Red Cannon fallback", stepLabel or "")
 			pcall(function()
 				if stepLabel == "Mountain Top Field" and handlers["Mountain Top Field"] then
@@ -7293,39 +7392,59 @@ do
 			getHumanoid():MoveTo(waypoint.Position)
 			local unstuckTries = 0
 			local autoGliderOpened = false
+			local descentGliderTried = false
 			local lastHopAt = 0
 			local lastGlideTryAt = 0
 			local glideTries = 0
+			local bestWpDist = distanceTo(waypoint.Position, true)
+			local lastProgressAt = os.clock()
+
+			local function isGliderOpen()
+				local ch = localPlayer.Character
+				if not ch then return false end
+				for _, child in ipairs(ch:GetChildren()) do
+					local n = child.Name
+					if n == "Glider" or n == "Parachute" or string.find(n, "Parachute", 1, true) or string.find(n, "Glider", 1, true) then
+						return true
+					end
+				end
+				return false
+			end
 
 			while distanceTo(waypoint.Position, true) > 4 do
 				local dt = RunService.Heartbeat:Wait()
 				local hum = getHumanoid()
-				if not dt or not hum or hum.Health <= 0 then
+				local rp = getRootPart()
+				if not dt or not hum or not rp or hum.Health <= 0 then
 					break
 				end
 
 				local curState = hum:GetState()
-				local curPos = getRootPart().Position
+				local curPos = rp.Position
 				local dropY = curPos.Y - waypoint.Position.Y
 				local flatDist = distanceTo(waypoint.Position, true)
-				local wantLowSpeedGlide = waypoint.Label == "" and hum.WalkSpeed < 40 and math.abs(dropY) < 6 and flatDist > 22
-				local hasGlider = localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) ~= nil
+				local wantLowSpeedGlide = waypoint.Label == "" and hum.WalkSpeed < 40 and math.abs(dropY) < 6 and flatDist > 26
+				local hasGlider = isGliderOpen()
 
-				if hasGlider then
-					autoGliderOpened = true
+				if curState == Enum.HumanoidStateType.Running or curState == Enum.HumanoidStateType.Landed then
+					descentGliderTried = false
+					autoGliderOpened = false
 					glideTries = 0
+				elseif hasGlider then
+					autoGliderOpened = true
+					descentGliderTried = true
 				end
 
-				-- 1) При WalkSpeed < 40 (< x3 хасты) на прямом открытом участке: прыжок -> ждём 0.14с / Freefall -> жмём Space пока реально не откроется Glider
+				-- 1) При WalkSpeed < 40 (< x3 хасты) на прямом открытом участке: 1 прыжок + ровно 1 нажатие Space (без спама)
 				if wantLowSpeedGlide and not hasGlider and curState ~= Enum.HumanoidStateType.Climbing then
-					if (curState == Enum.HumanoidStateType.Running or curState == Enum.HumanoidStateType.Landed) and (os.clock() - lastHopAt) >= 0.45 then
+					if (curState == Enum.HumanoidStateType.Running or curState == Enum.HumanoidStateType.Landed) and (os.clock() - lastHopAt) >= 0.65 then
 						local fwd = Vector3.new(waypoint.Position.X - curPos.X, 0, waypoint.Position.Z - curPos.Z)
 						local clearAhead = true
 						if fwd.Magnitude > 0.5 then
 							local rParams = RaycastParams.new()
 							rParams.FilterType = Enum.RaycastFilterType.Exclude
 							rParams.FilterDescendantsInstances = { localPlayer.Character, getNavRampFolder() }
-							if workspace:Raycast(curPos, fwd.Unit * 10, rParams) then
+							if workspace:Raycast(curPos, fwd.Unit * 12, rParams) then
 								clearAhead = false
 							end
 						end
@@ -7341,18 +7460,19 @@ do
 							disableJumpRequests()
 							hum:MoveTo(waypoint.Position)
 						end
-					elseif (curState == Enum.HumanoidStateType.Freefall or (curState == Enum.HumanoidStateType.Jumping and (os.clock() - lastHopAt) >= 0.14)) and glideTries < 3 and (os.clock() - lastGlideTryAt) >= 0.12 then
+					elseif (curState == Enum.HumanoidStateType.Freefall or (curState == Enum.HumanoidStateType.Jumping and (os.clock() - lastHopAt) >= 0.16)) and glideTries < 1 and (os.clock() - lastGlideTryAt) >= 0.35 then
 						lastGlideTryAt = os.clock()
-						glideTries += 1
+						glideTries = 1
 						pcall(function()
 							input.prepareInput()
 							input.pressKey(Enum.KeyCode.Space)
 						end)
 						hum:MoveTo(waypoint.Position)
 					end
-				-- 2) Авто-парашют/глайдер на спусках (dropY > 12)
-				elseif curState == Enum.HumanoidStateType.Freefall and dropY > 12 and flatDist > 12 and not hasGlider and (os.clock() - lastGlideTryAt) >= 0.15 then
+				-- 2) Авто-парашют/глайдер на спусках: ОДИН раз за падение (dropY > 16, flatDist > 16), без спама Space
+				elseif curState == Enum.HumanoidStateType.Freefall and dropY > 16 and flatDist > 16 and not hasGlider and not descentGliderTried and (os.clock() - lastGlideTryAt) >= 0.6 then
 					lastGlideTryAt = os.clock()
+					descentGliderTried = true
 					pcall(function()
 						if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
 							input.prepareInput()
@@ -7362,30 +7482,36 @@ do
 						input.pressKey(Enum.KeyCode.Space)
 					end)
 					hum:MoveTo(waypoint.Position)
-				elseif hasGlider or autoGliderOpened then
-					local shouldClose = (flatDist < 10) or (stuckTime > 0.15) or (curState ~= Enum.HumanoidStateType.Freefall and curState ~= Enum.HumanoidStateType.Jumping) or (not wantLowSpeedGlide and dropY < 5)
-					if shouldClose then
+				elseif hasGlider then
+					local shouldClose = (flatDist < 8) or (stuckTime > 0.35) or (not wantLowSpeedGlide and dropY < 4)
+					if shouldClose and (os.clock() - lastGlideTryAt) >= 0.4 then
+						lastGlideTryAt = os.clock()
 						autoGliderOpened = false
-						glideTries = 0
-						if hasGlider then
-							pcall(function()
-								input.prepareInput()
-								input.pressKey(Enum.KeyCode.Space)
-							end)
-						end
+						pcall(function()
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.Space)
+						end)
 					else
 						hum:MoveTo(waypoint.Position)
 					end
 				end
 
-				if curState == Enum.HumanoidStateType.Climbing then
+				-- Контроль реального прогресса к вейпоинту (ловит скольжение вдоль стен/хайвов)
+				if flatDist < bestWpDist - 1.2 then
+					bestWpDist = flatDist
+					lastProgressAt = os.clock()
+				end
+
+				if curState == Enum.HumanoidStateType.Climbing or hasGlider then
 					stuckTime = 0
-				elseif not (distanceTo(position2) < 0.12) then
+					lastProgressAt = os.clock()
+				elseif distanceTo(position2) >= 0.12 and (os.clock() - lastProgressAt) < 2.6 then
 					stuckTime = 0
 				else
 					stuckTime += dt
-					if stuckTime > 0.25 then
+					if stuckTime > 0.25 or (os.clock() - lastProgressAt) >= 2.6 then
 						stuckTime = 0
+						lastProgressAt = os.clock()
 						unstuckTries += 1
 						if unstuckTries >= 2 and waypoint.Position.Y - curPos.Y > 8 then
 							stopMovement()
@@ -7428,8 +7554,8 @@ do
 			if cfg.vars.movement ~= "Tween" then
 				local curP = getRootPart() and getRootPart().Position
 				local rc = workspace.Toys:FindFirstChild("Red Cannon")
-				-- Быстрый вылет на Mountain Top через Red Cannon (для Mondo Chick и др.)
-				if label == "Mountain Top Field" and curP and target.Y - curP.Y > 40 and rc and distanceTo(rc.Platform.Position, true) < 180 and handlers["Mountain Top Field"] then
+				-- Быстрый вылет на Mountain Top через Red Cannon ТОЛЬКО если пушка включена и персонаж рядом с ней (иначе идём по графу travelTo)
+				if label == "Mountain Top Field" and cfg.vars.cannon and (not state.bees or state.bees >= 25) and curP and target.Y - curP.Y > 40 and rc and distanceTo(rc.Platform.Position, true) < 35 and handlers["Mountain Top Field"] then
 					pcall(handlers["Mountain Top Field"])
 					waitForLanding()
 				else
@@ -7455,14 +7581,14 @@ do
 					state.goToFails[gKey] = 0
 					local curP = getRootPart() and getRootPart().Position
 					local rc = workspace.Toys:FindFirstChild("Red Cannon")
-					if label == "Mountain Top Field" and rc and distanceTo(rc.Platform.Position, true) < 220 and handlers["Mountain Top Field"] then
+					if label == "Mountain Top Field" and cfg.vars.cannon and (not state.bees or state.bees >= 25) and rc and distanceTo(rc.Platform.Position, true) < 40 and handlers["Mountain Top Field"] then
 						logger.log("goTo fallback Red Cannon -> Mountain Top Field")
 						pcall(handlers["Mountain Top Field"])
 						waitForLanding()
 					elseif curP and target.Y - curP.Y > 18 then
 						logger.log("goTo fallback smooth ramp ->", gKey)
 						pcall(climbToPlatform, target, label, false)
-					elseif rc and distanceTo(rc.Platform.Position, true) < 180 then
+					elseif cfg.vars.cannon and (not state.bees or state.bees >= 25) and rc and distanceTo(rc.Platform.Position, true) < 40 then
 						logger.log("goTo fallback Red Cannon ->", gKey)
 						pcall(function()
 							useToyAt("Red Cannon", "Fire the Red Cannon")
@@ -7531,10 +7657,11 @@ do
 				if fails >= 2 and cfg.vars.movement ~= "Tween" then
 					state.fieldFailCount[fKey] = 0
 					local curP = getRootPart() and getRootPart().Position
+					local rc = workspace.Toys:FindFirstChild("Red Cannon")
 					if curP and position.Y - curP.Y > 20 then
 						logger.log("Fallback giant smooth ramp ->", fKey)
 						pcall(climbToPlatform, position, fKey, false)
-					else
+					elseif cfg.vars.cannon and (not state.bees or state.bees >= 25) and rc and distanceTo(rc.Platform.Position, true) < 40 then
 						logger.log("Fallback route via Red Cannon ->", fKey)
 						pcall(function()
 							useToyAt("Red Cannon", "Fire the Red Cannon")
@@ -54677,12 +54804,20 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						end
 						matchedKey = findMatch(toySelf.messages, text2, true)
 						if matchedKey then
+							if name == "Mythic Meteor Shower" or toySelf.messages[matchedKey] == "Auto Meteor Shower" then
+								logger.warn("Auto Meteor Shower failed (" .. tostring(text2) .. "), retry in 1h")
+								setTimer(name, os.time() + 3600)
+								return
+							end
 							controls[toySelf.messages[matchedKey]].Set(false)
 							return
 						end
 						timeText = string.match(text2, "%(([^)]+)%)")
 						if not timeText then
 							logger.warn(text2, toyColor)
+							if name == "Mythic Meteor Shower" then
+								setTimer(name, os.time() + 3600)
+							end
 							return
 						end
 						timeDigits = string.gsub(timeText, "s", "")
@@ -54751,15 +54886,20 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						return
 					end
 				elseif name ~= "Night Memory Match" or cfg.vars.movement ~= "Tween" then
-					if name == "Night Memory Match" or name == "Free Royal Jelly Dispenser" then
+					if name == "Night Memory Match" or name == "Free Royal Jelly Dispenser" or name == "Mythic Meteor Shower" then
 						ok2 = nil
 
-						for i = 1, 4 do
+						for i = 1, (name == "Mythic Meteor Shower" and 2 or 4) do
 							ok2 = ok2 or pcall(goTo, position2, name)
 						end
 
 						if not ok2 then
-							toySelf.time[name] = os.clock()
+							if name == "Mythic Meteor Shower" then
+								logger.warn("Auto Meteor Shower unreachable, retry in 1h")
+								setTimer(name, os.time() + 3600)
+							else
+								toySelf.time[name] = os.clock()
+							end
 							return
 						end
 					else
@@ -54771,7 +54911,11 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 				if not input:pressActivateButton() then
 					logger.warn("Failed to activate", name)
-					toySelf.time[name] = os.clock()
+					if name == "Mythic Meteor Shower" then
+						setTimer(name, os.time() + 3600)
+					else
+						toySelf.time[name] = os.clock()
+					end
 				else
 					activateButton = gameGui.ActivateButton
 
@@ -54820,6 +54964,11 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						v155 = findMatch(toySelf.messages, text, true)
 
 						if v155 then
+							if name == "Mythic Meteor Shower" or toySelf.messages[v155] == "Auto Meteor Shower" then
+								logger.warn("Auto Meteor Shower failed (" .. tostring(text) .. "), retry in 1h")
+								setTimer(name, os.time() + 3600)
+								return
+							end
 							controls[toySelf.messages[v155]].Set(false)
 							setTimer(name, nil)
 							return
@@ -54829,6 +54978,9 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						v157 = string.match(v156, "%(([^)]+)%)")
 						if not v157 then
 							logger.warn(v156, color)
+							if name == "Mythic Meteor Shower" then
+								setTimer(name, os.time() + 3600)
+							end
 							return
 						end
 						v158 = string.gsub(v157, "s", "")
@@ -55532,48 +55684,82 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				end
 			end
 
-			if not (not cfg.toys.hiddenstickers or cfg.vars.movement ~= "Tween") then
+			if cfg.toys.hiddenstickers then
 				local closestSticker = nil
 
 				for k in pairs(tracked.stickers) do
-					if not ((k.Position - Vector3.new(96, 30, 595)).magnitude < 300) then
-						if k.ClickDetector.MaxActivationDistance > 0 then
-							local distance = distanceTo(k.Position)
-
-							if not closestSticker or distance < closestSticker.d then
-								closestSticker = { d = distance, v = k }
-							end
-						end
-					else
+					if not k or not k.Parent or not k:FindFirstChild("ClickDetector") then
 						tracked.stickers[k] = nil
+					elseif (k.Position - Vector3.new(96, 30, 595)).magnitude < 300 then
+						tracked.stickers[k] = nil
+					elseif k.ClickDetector.MaxActivationDistance > 0 then
+						local distance = distanceTo(k.Position)
+
+						if not closestSticker or distance < closestSticker.d then
+							closestSticker = { d = distance, v = k }
+						end
 					end
 				end
 
 				if closestSticker then
 					local stickerPart = closestSticker.v
+					local cd = stickerPart:FindFirstChild("ClickDetector")
+					local clickRange = math.max(14, (cd and cd.MaxActivationDistance or 16) - 2)
 					logger.log("Collecting hidden sticker")
 					local reachedSticker = false
 
-					for i = 1, 4 do
-						if not reachedSticker then
-							pcall(tweenTo, stickerPart.Position)
-							reachedSticker = distanceTo(stickerPart.Position) < 5
+					if cfg.vars.movement == "Tween" then
+						for i = 1, 4 do
+							if not reachedSticker then
+								pcall(tweenTo, stickerPart.Position)
+								reachedSticker = distanceTo(stickerPart.Position) < 5
+							end
+						end
+					else
+						-- Walk mode: подбегаем к стикеру по графу, а если он высоко на стене/крыше — поднимаемся по невидимой рампе
+						for i = 1, 2 do
+							if not stickerPart.Parent then break end
+							if distanceTo(stickerPart.Position) <= clickRange then
+								reachedSticker = true
+								break
+							end
+							pcall(goTo, stickerPart.Position, "Hidden Sticker")
+							if distanceTo(stickerPart.Position) <= clickRange then
+								reachedSticker = true
+								break
+							end
+							local rp = getRootPart()
+							if rp and (stickerPart.Position.Y - rp.Position.Y > 6 or distanceTo(stickerPart.Position) > clickRange) and distanceTo(stickerPart.Position, true) < 120 then
+								pcall(climbToPlatform, stickerPart.Position, "Hidden Sticker", false)
+							end
+							if distanceTo(stickerPart.Position) <= clickRange then
+								reachedSticker = true
+								break
+							end
+							pcall(walkTo, stickerPart.Position, true, math.min(clickRange - 2, 10))
+							if distanceTo(stickerPart.Position) <= clickRange then
+								reachedSticker = true
+								break
+							end
 						end
 					end
 
-					if not reachedSticker then
+					if not reachedSticker or not stickerPart.Parent or not cd then
+						clearClimbRamps()
 						tracked.stickers[stickerPart] = nil
 						error("return", 0)
 					end
 
 					local now = os.clock()
-					fireclickdetector(stickerPart.ClickDetector, 5)
+					pcall(fireclickdetector, cd, 0)
+					pcall(fireclickdetector, cd, 5)
 
 					while not (not stickerPart.Parent or not (os.clock() - now < 2)) do
 						RunService.Heartbeat:Wait()
 					end
 
-					task.wait(1)
+					clearClimbRamps()
+					task.wait(0.5)
 					tracked.stickers[stickerPart] = nil
 					error("return", 0)
 				end
@@ -56860,10 +57046,38 @@ local autofarmLoop
 do
 	local stickBugChallenge
 
+	local function findActiveStickBugRoot()
+		for k in pairs(tracked.stickbug) do
+			if k and k.Parent and k:FindFirstChild("HumanoidRootPart") and string.find(k.Name, "Stick Bug", 1, true) then
+				return k.HumanoidRootPart
+			end
+		end
+		local monsters = workspace:FindFirstChild("Monsters")
+		if monsters then
+			for _, m in ipairs(monsters:GetChildren()) do
+				if m:FindFirstChild("HumanoidRootPart") then
+					if string.find(m.Name, "Stick Bug", 1, true) then
+						tracked.stickbug[m] = true
+						return m.HumanoidRootPart
+					elseif string.find(m.Name, "Stick", 1, true) then
+						tracked.stickbug[m] = true
+					end
+				end
+			end
+		end
+		return nil
+	end
+
+	local function isStickBugUIActive(sbChallengeInfo)
+		return sbChallengeInfo and sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9
+	end
+
 	stickBugChallenge = function()
 		local sbChallengeInfo = localPlayer.PlayerGui.ScreenGui.ChallengeInfo.SBChallengeInfo
+		local existingSbRoot = findActiveStickBugRoot()
+		local sbActive = isStickBugUIActive(sbChallengeInfo) or existingSbRoot ~= nil
 
-		if not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9) then
+		if not sbActive then
 			if cfg.stickbug.spawn then
 				local ok = not (not cfg.stickbug.tickets and getTimer("Stick Bug"))
 
@@ -56959,42 +57173,31 @@ do
 			end
 		else
 			local targetValue = sbChallengeInfo.TargetValue
+			local humanoidRootPart = existingSbRoot or findActiveStickBugRoot()
+			local v123 = nil
+			local v124 = "d"
+
+			local waitModel = os.clock()
+			while not humanoidRootPart and os.clock() - waitModel < 6 do
+				humanoidRootPart = findActiveStickBugRoot()
+				if not humanoidRootPart then
+					RunService.Heartbeat:Wait()
+				end
+			end
+
 			local label = findMatch(availableFields, targetValue.Text, true)
+			if not label and humanoidRootPart and humanoidRootPart.Parent then
+				local sbFld = getFieldAt(humanoidRootPart.Position)
+				if sbFld then
+					label = sbFld.Name
+				end
+			end
 			if not label then
 				return
 			end
 
 			if cfg.stickbug.totem then
 				destroyTotems()
-			end
-
-			local humanoidRootPart = nil
-			local v123 = nil
-			local v124 = "d"
-
-			local waitModel = os.clock()
-			while not humanoidRootPart and os.clock() - waitModel < 6 do
-				for k in pairs(tracked.stickbug) do
-					if k and k.Parent and k:FindFirstChild("HumanoidRootPart") and string.find(k.Name, "Stick Bug") then
-						humanoidRootPart = k.HumanoidRootPart
-						break
-					end
-				end
-				if not humanoidRootPart then
-					local monsters = workspace:FindFirstChild("Monsters")
-					if monsters then
-						for _, m in ipairs(monsters:GetChildren()) do
-							if m:FindFirstChild("HumanoidRootPart") and string.find(m.Name, "Stick Bug") then
-								tracked.stickbug[m] = true
-								humanoidRootPart = m.HumanoidRootPart
-								break
-							end
-						end
-					end
-				end
-				if not humanoidRootPart then
-					RunService.Heartbeat:Wait()
-				end
 			end
 
 			if not humanoidRootPart then
@@ -57007,6 +57210,7 @@ do
 				end
 			end
 
+			logger.log("Fighting Stick Bug in", label)
 			setField(label)
 			local platform = state.platform
 			local now = os.clock()
@@ -57027,60 +57231,69 @@ do
 			threads:Cancel("stickbugfield")
 
 			threads:Add("stickbugfield", function()
-				while not (not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9) or not (os.clock() - now < 600)) do
-					if RunService.Heartbeat:Wait() then
-						local match = findMatch(availableFields, targetValue.Text, true)
+				local missingSince = nil
+				while os.clock() - now < 600 do
+					if not RunService.Heartbeat:Wait() then
+						break
+					end
+					local liveSb = (humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart or findActiveStickBugRoot()
+					if liveSb then
+						humanoidRootPart = liveSb
+					end
+					local activeNow = isStickBugUIActive(sbChallengeInfo) or liveSb ~= nil
+					if not activeNow then
+						missingSince = missingSince or os.clock()
+						if os.clock() - missingSince >= 3 then
+							break
+						end
+						continue
+					end
+					missingSince = nil
 
-						if match then
-							if match ~= label then
-								local now2 = os.clock()
-
-								while not localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now2 < 4 do
-									RunService.Heartbeat:Wait()
-								end
-
-								local now3 = os.clock()
-
-								while not (not localPlayer.Character:FindFirstChild("Splinter Trap") or not (os.clock() - now3 < 30)) do
-									RunService.Heartbeat:Wait()
-								end
-
-								if cfg.stickbug.loot then
-									if platform then
-										platform.Position = Vector3.new(0, 0, 0)
-									end
-									clearClimbRamps()
-									local lootOptions = { loot = true, loot2 = true }
-									v123 = true
-									local now4 = os.clock()
-
-									while not (not pickTarget(lootOptions) or not (os.clock() - now4 < 10)) do
-										RunService.Heartbeat:Wait()
-									end
-
-									v123 = nil
-								end
-
-								if not (not (os.clock() - now2 < 6) or cfg.vars.movement ~= "Tween") then
-									task.wait(6 - (os.clock() - now2))
-								end
-
-								humanoidRootPart = nil
-								label = match
-
-								for k in pairs(tracked.stickbug) do
-									if not (not k:FindFirstChild("HumanoidRootPart") or not string.find(k.Name, "Stick Bug")) then
-										humanoidRootPart = k.HumanoidRootPart
-										break
-									end
-								end
-							end
-
-							continue
+					local match = findMatch(availableFields, targetValue.Text, true)
+					if not match and liveSb and liveSb.Parent then
+						local f = getFieldAt(liveSb.Position)
+						if f then
+							match = f.Name
 						end
 					end
 
-					break
+					if match and match ~= label then
+						local now2 = os.clock()
+
+						while not localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now2 < 4 do
+							RunService.Heartbeat:Wait()
+						end
+
+						local now3 = os.clock()
+
+						while not (not localPlayer.Character:FindFirstChild("Splinter Trap") or not (os.clock() - now3 < 30)) do
+							RunService.Heartbeat:Wait()
+						end
+
+						if cfg.stickbug.loot then
+							if platform then
+								platform.Position = Vector3.new(0, 0, 0)
+							end
+							clearClimbRamps()
+							local lootOptions = { loot = true, loot2 = true }
+							v123 = true
+							local now4 = os.clock()
+
+							while not (not pickTarget(lootOptions) or not (os.clock() - now4 < 10)) do
+								RunService.Heartbeat:Wait()
+							end
+
+							v123 = nil
+						end
+
+						if not (not (os.clock() - now2 < 6) or cfg.vars.movement ~= "Tween") then
+							task.wait(6 - (os.clock() - now2))
+						end
+
+						label = match
+						humanoidRootPart = findActiveStickBugRoot() or humanoidRootPart
+					end
 				end
 
 				label = nil
@@ -57095,6 +57308,10 @@ do
 					destroyTotems()
 				end
 
+				if label and (not humanoidRootPart or not humanoidRootPart.Parent) then
+					humanoidRootPart = findActiveStickBugRoot()
+				end
+
 				if not (not label or not humanoidRootPart) then
 					reportStatus(3)
 					setField(label)
@@ -57102,234 +57319,51 @@ do
 					local v126 = true
 
 					for k in pairs(tracked.stickbug) do
-						local HumanoidRootPart = k:FindFirstChild("HumanoidRootPart")
-
-						if not (not HumanoidRootPart or getFieldAt(HumanoidRootPart.Position) ~= currentField) then
-							v126 = nil
+						if k and k.Parent then
+							local hrpMob = k:FindFirstChild("HumanoidRootPart")
+							if hrpMob and getFieldAt(hrpMob.Position) == currentField then
+								v126 = nil
+								break
+							end
 						end
 					end
 
 					if not v126 then
-						local ok2, y, position2, position3
+						local platY = position.Y + 21
+						platform.Position = Vector3.new(position.X, platY, position.Z)
 
-						if not (not v125 or cfg.stickbug.circle) then
-							local ok3 = distanceTo(humanoidRootPart.Position + Vector3.new(0, 20, 25)) > 30
-
-							if not ok3 then
-								local y2 = humanoidRootPart.Position.Y
-								ok3 = not not (math.abs(getRootPart().Position.Y - y2 - 20) > 10)
-							end
-
-							if ok3 then
-								platform.Position = humanoidRootPart.Position + Vector3.new(0, 20, 25)
-								climbToPlatform(platform.Position, "Stickbug Platform", true)
-							elseif not v125 and not cfg.stickbug.circle then
-								ok2 = distanceTo(position + Vector3.new(0, 20, 25)) > 30
-
-								if ok2 then
-									platform.Position = position + Vector3.new(0, 20, 25)
-									climbToPlatform(platform.Position, "Sticknymph Platform", true)
-								else
-									y = position.Y
-									ok2 = not not (math.abs(getRootPart().Position.Y - y - 20) > 10)
-
-									if ok2 then
-										platform.Position = position + Vector3.new(0, 20, 25)
-										climbToPlatform(platform.Position, "Sticknymph Platform", true)
-									elseif not v125 or not cfg.stickbug.circle then
-										if not v125 and cfg.stickbug.circle then
-											position2 = nil
-
-											if v124 == "d" then
-												position2 = position + Vector3.new(-20, 20, 0)
-												v124 = "l"
-											elseif v124 == "l" then
-												position2 = position + Vector3.new(0, 20, -20)
-												v124 = "u"
-											elseif v124 ~= "u" then
-												if v124 == "r" then
-													position2 = position + Vector3.new(0, 20, 20)
-													v124 = "d"
-												end
-											else
-												position2 = position + Vector3.new(20, 20, 0)
-												v124 = "r"
-											end
-
-											platform.Position = position2
-											climbToPlatform(platform.Position, "Sticknymph Platform", true)
-										end
-									else
-										position3 = nil
-
-										if v124 == "d" then
-											position3 = humanoidRootPart.Position + Vector3.new(-20, 20, 0)
-											v124 = "l"
-										elseif v124 == "l" then
-											position3 = humanoidRootPart.Position + Vector3.new(0, 20, -20)
-											v124 = "u"
-										elseif v124 ~= "u" then
-											if v124 == "r" then
-												position3 = humanoidRootPart.Position + Vector3.new(0, 20, 20)
-												v124 = "d"
-											end
-										else
-											position3 = humanoidRootPart.Position + Vector3.new(20, 20, 0)
-											v124 = "r"
-										end
-
-										platform.Position = position3
-										climbToPlatform(platform.Position, "Stickbug Platform", true)
-									end
-								end
-							elseif not v125 or not cfg.stickbug.circle then
-								if not v125 and cfg.stickbug.circle then
-									position2 = nil
-
-									if v124 == "d" then
-										position2 = position + Vector3.new(-20, 20, 0)
-										v124 = "l"
-									elseif v124 == "l" then
-										position2 = position + Vector3.new(0, 20, -20)
-										v124 = "u"
-									elseif v124 ~= "u" then
-										if v124 == "r" then
-											position2 = position + Vector3.new(0, 20, 20)
-											v124 = "d"
-										end
-									else
-										position2 = position + Vector3.new(20, 20, 0)
-										v124 = "r"
-									end
-
-									platform.Position = position2
-									climbToPlatform(platform.Position, "Sticknymph Platform", true)
-								end
-							else
-								position3 = nil
-
-								if v124 == "d" then
-									position3 = humanoidRootPart.Position + Vector3.new(-20, 20, 0)
-									v124 = "l"
-								elseif v124 == "l" then
-									position3 = humanoidRootPart.Position + Vector3.new(0, 20, -20)
-									v124 = "u"
-								elseif v124 ~= "u" then
-									if v124 == "r" then
-										position3 = humanoidRootPart.Position + Vector3.new(0, 20, 20)
-										v124 = "d"
-									end
-								else
-									position3 = humanoidRootPart.Position + Vector3.new(20, 20, 0)
-									v124 = "r"
-								end
-
-								platform.Position = position3
-								climbToPlatform(platform.Position, "Stickbug Platform", true)
-							end
-						elseif not v125 and not cfg.stickbug.circle then
-							ok2 = distanceTo(position + Vector3.new(0, 20, 25)) > 30
-
-							if ok2 then
-								platform.Position = position + Vector3.new(0, 20, 25)
-								climbToPlatform(platform.Position, "Sticknymph Platform", true)
-							else
-								y = position.Y
-								ok2 = not not (math.abs(getRootPart().Position.Y - y - 20) > 10)
-
-								if ok2 then
-									platform.Position = position + Vector3.new(0, 20, 25)
-									climbToPlatform(platform.Position, "Sticknymph Platform", true)
-								elseif not v125 or not cfg.stickbug.circle then
-									if not v125 and cfg.stickbug.circle then
-										position2 = nil
-
-										if v124 == "d" then
-											position2 = position + Vector3.new(-20, 20, 0)
-											v124 = "l"
-										elseif v124 == "l" then
-											position2 = position + Vector3.new(0, 20, -20)
-											v124 = "u"
-										elseif v124 ~= "u" then
-											if v124 == "r" then
-												position2 = position + Vector3.new(0, 20, 20)
-												v124 = "d"
-											end
-										else
-											position2 = position + Vector3.new(20, 20, 0)
-											v124 = "r"
-										end
-
-										platform.Position = position2
-										climbToPlatform(platform.Position, "Sticknymph Platform", true)
-									end
-								else
-									position3 = nil
-
-									if v124 == "d" then
-										position3 = humanoidRootPart.Position + Vector3.new(-20, 20, 0)
-										v124 = "l"
-									elseif v124 == "l" then
-										position3 = humanoidRootPart.Position + Vector3.new(0, 20, -20)
-										v124 = "u"
-									elseif v124 ~= "u" then
-										if v124 == "r" then
-											position3 = humanoidRootPart.Position + Vector3.new(0, 20, 20)
-											v124 = "d"
-										end
-									else
-										position3 = humanoidRootPart.Position + Vector3.new(20, 20, 0)
-										v124 = "r"
-									end
-
-									platform.Position = position3
-									climbToPlatform(platform.Position, "Stickbug Platform", true)
-								end
-							end
-						elseif not v125 or not cfg.stickbug.circle then
-							if not v125 and cfg.stickbug.circle then
-								position2 = nil
-
-								if v124 == "d" then
-									position2 = position + Vector3.new(-20, 20, 0)
-									v124 = "l"
-								elseif v124 == "l" then
-									position2 = position + Vector3.new(0, 20, -20)
-									v124 = "u"
-								elseif v124 ~= "u" then
-									if v124 == "r" then
-										position2 = position + Vector3.new(0, 20, 20)
-										v124 = "d"
-									end
-								else
-									position2 = position + Vector3.new(20, 20, 0)
-									v124 = "r"
-								end
-
-								platform.Position = position2
-								climbToPlatform(platform.Position, "Sticknymph Platform", true)
-							end
-						else
-							position3 = nil
-
+						local baseCenter = v125 and humanoidRootPart.Position or position
+						local targetStand
+						if cfg.stickbug.circle then
 							if v124 == "d" then
-								position3 = humanoidRootPart.Position + Vector3.new(-20, 20, 0)
+								targetStand = Vector3.new(baseCenter.X - 20, platY, baseCenter.Z)
 								v124 = "l"
 							elseif v124 == "l" then
-								position3 = humanoidRootPart.Position + Vector3.new(0, 20, -20)
+								targetStand = Vector3.new(baseCenter.X, platY, baseCenter.Z - 20)
 								v124 = "u"
-							elseif v124 ~= "u" then
-								if v124 == "r" then
-									position3 = humanoidRootPart.Position + Vector3.new(0, 20, 20)
-									v124 = "d"
-								end
-							else
-								position3 = humanoidRootPart.Position + Vector3.new(20, 20, 0)
+							elseif v124 == "u" then
+								targetStand = Vector3.new(baseCenter.X + 20, platY, baseCenter.Z)
 								v124 = "r"
+							else
+								targetStand = Vector3.new(baseCenter.X, platY, baseCenter.Z + 20)
+								v124 = "d"
 							end
+						else
+							local cx = math.clamp(baseCenter.X, position.X - vector.X * 0.45, position.X + vector.X * 0.45)
+							local cz = math.clamp(baseCenter.Z + 12, position.Z - vector.Z * 0.45, position.Z + vector.Z * 0.45)
+							targetStand = Vector3.new(cx, platY, cz)
+						end
 
-							platform.Position = position3
-							climbToPlatform(platform.Position, "Stickbug Platform", true)
+						local myRp = getRootPart()
+						local onPlatform = myRp and myRp.Position.Y >= platY - 3 and getFieldAt(myRp.Position) == currentField
+						if not onPlatform then
+							climbToPlatform(targetStand, "Stickbug Platform", true)
+						elseif cfg.stickbug.circle or distanceTo(targetStand, true) > 26 then
+							if cfg.vars.movement == "Tween" then
+								goTo(targetStand + Vector3.new(0, 4, 0), "Stickbug Platform")
+							else
+								pcall(walkTo, targetStand, true, 6)
+							end
 						end
 
 						local stickBug = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Stick Bug"]
@@ -57341,7 +57375,7 @@ do
 
 						if not cfg.stickbug.circle then
 							farmStep({
-								origin = platform.Position,
+								origin = targetStand,
 								loot = true,
 								range = 30,
 								ignoreflower = true,
@@ -63543,7 +63577,7 @@ do
 							end
 
 							if not (not routeItem.Group or state.group) then
-								state.group = localPlayer:IsInGroup(3982592)
+								state.group = isInBSSGroup()
 							end
 
 							if not alreadyRedeemed and (not routeItem.Group or state.group) then
@@ -65916,7 +65950,55 @@ which bees and get all 3 targets if
 				planterTimersFolder.Toggle(true, true)
 
 				threads:Add("PlanterStats", function()
+					local function syncPlantersFromWorkspace()
+						local folder = workspace:FindFirstChild("Planters")
+						if not folder then return end
+						-- Удаляем уже собранные/исчезнувшие плантеры
+						for i = #tracked.planters, 1, -1 do
+							local p = tracked.planters[i]
+							if p.bulb and not p.bulb.Parent then
+								table.remove(tracked.planters, i)
+							elseif p.percent and not p.percent.Parent then
+								table.remove(tracked.planters, i)
+							end
+						end
+						-- Добавляем плантеры, которые прогрузились позже старта
+						for _, child in ipairs(folder:GetChildren()) do
+							if child.Name == "PlanterBulb" and child:FindFirstChild("Gui Attach") and child:FindFirstChild("GrowthPercent") then
+								local exists = false
+								for _, p in ipairs(tracked.planters) do
+									if p.bulb == child or p.percent == child.GrowthPercent then
+										exists = true
+										break
+									end
+								end
+								if not exists then
+									local ga = child["Gui Attach"]
+									local pg = ga:FindFirstChild("Planter Gui")
+									local bar = pg and pg:FindFirstChild("Bar")
+									local tl = bar and bar:FindFirstChild("TextLabel")
+									local fld = getFieldAt(child.Position)
+									local pName = tl and string.match(tl.Text, "(.+)%s%(")
+									if tl and fld and pName then
+										table.insert(tracked.planters, {
+											bulb = child,
+											field = fld.Name,
+											position = child.Position,
+											name = pName,
+											puffshrooms = child:FindFirstChild("PuffshroomSpores"),
+											percent = child.GrowthPercent,
+											textLabel = tl,
+											lastPct = child.GrowthPercent.Value,
+											lastPctAt = os.clock(),
+										})
+									end
+								end
+							end
+						end
+					end
+
 					local function refreshPlanters()
+						pcall(syncPlantersFromWorkspace)
 						for i = 1, 3 do
 							local okT, text = pcall(planterTimeLeft, tracked.planters[i], true)
 							if not okT or type(text) ~= "string" then
@@ -65933,7 +66015,7 @@ which bees and get all 3 targets if
 						end
 					end
 					refreshPlanters()
-					while task.wait(2) do
+					while task.wait(1) do
 						refreshPlanters()
 					end
 				end)
@@ -66504,7 +66586,7 @@ which bees and get all 3 targets if
 						connections:Cancel("stickers")
 						connections:Cancel("stickers2")
 					end
-				end, "toys", "hiddenstickers", { Tween = true })
+				end, "toys", "hiddenstickers")
 			end
 
 			local Progression = toys.AddFolder("Progression")
