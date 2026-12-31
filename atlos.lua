@@ -1643,7 +1643,7 @@ do
 	TextLabel.TextSize = 14
 	TextLabel.TextXAlignment = Enum.TextXAlignment.Left
 	TextLabel.Position = UDim2.new(0, 10, 0, 0)
-	TextLabel.Size = UDim2.new(0.5, -10, 0, 25)
+	TextLabel.Size = UDim2.new(0.82, -10, 0, 25)
 	TextLabel.Parent = Frame
 	local ImageButton = Instance.new("ImageButton")
 	ImageButton.Name = "Indicator"
@@ -2297,7 +2297,9 @@ do
 	do
 		local clone = uiParts.bar:Clone()
 		local indicator = clone.Indicator
-		clone.Title.Text = title
+		clone.Title.Text = title .. " | IDLE"
+		uiParts.mainTitle = clone.Title
+		uiParts.baseTitle = title
 		clone.Parent = ImageLabel
 
 		clone.InputBegan:Connect(function(n)
@@ -6711,9 +6713,17 @@ local function findPath(from, to, useCannon, nodes, links)
 	raycastParams.FilterDescendantsInstances = { workspace.Map, filterList, workspace.Gates }
 	raycastParams.FilterType = Enum.RaycastFilterType.Include
 
+	local fallbackStartNode = nil
+	local fallbackStartDist = 35
+
 	for k, nodePosition in pairs(nodePositions) do
 		local magnitude = (from - nodePosition).magnitude
 		local magnitude2 = (to - nodePosition).magnitude
+
+		if magnitude < fallbackStartDist then
+			fallbackStartDist = magnitude
+			fallbackStartNode = k
+		end
 
 		if not (not (magnitude < huge) or not (magnitude < 100) or workspace:Raycast(from, nodePosition - from, raycastParams)) then
 			huge = magnitude
@@ -6724,6 +6734,10 @@ local function findPath(from, to, useCannon, nodes, links)
 			huge2 = magnitude2
 			goalNode = k
 		end
+	end
+
+	if not startNode then
+		startNode = fallbackStartNode
 	end
 
 	if not startNode or not goalNode then
@@ -6780,12 +6794,12 @@ local function findPath(from, to, useCannon, nodes, links)
 				if not useCannon or link.label == "" or link.label == "Jump" or link.label == "Jump1" or link.label == "CoconutJump" or link.label == "MultiJump" or link.label == "Drop" or link.label == "Wait" or (from - to).magnitude < 300 then
 					newCost = baseCost + (neighborPosition - currentPosition).magnitude
 				else
-					newCost = baseCost + (from - currentPosition).magnitude * 0.7
+					newCost = baseCost + (neighborPosition - currentPosition).magnitude * 0.75
 				end
 
 				if not openSet[k] then
 					local v92 = newCost
-					local magnitude2 = useCannon and 0 or (neighborPosition - goalPosition).magnitude
+					local magnitude2 = (neighborPosition - goalPosition).magnitude
 					openSet[k] = { v92, magnitude2, v92 + magnitude2 }
 					cameFrom[k] = { parent = currentNode, connection = link }
 				elseif newCost < openSet[k][1] then
@@ -6897,15 +6911,9 @@ local function smartUnstuck(targetPos, attempt)
 	local flatDiff = Vector3.new(targetPos.X - cur.X, 0, targetPos.Z - cur.Z)
 	local dir = flatDiff.Magnitude > 0.1 and flatDiff.Unit or rp.CFrame.LookVector
 
-	-- Любой подъём вверх -> плавный пологий пандус шагом БЕЗ прыжков
-	if targetPos.Y > cur.Y + 1.5 then
-		spawnInvisibleRamp(cur, targetPos)
-		hum:MoveTo(targetPos)
-		return
-	end
-
+	-- Без спавна невидимых партов в обычном движении / на лестницах / паффшрумах
 	if attempt == 1 then
-		-- Попытка 1: плавный обход препятствия в свободную сторону по Raycast (без прыжка на месте)
+		-- Попытка 1: шаг в свободную сторону по Raycast
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { localPlayer.Character, getNavRampFolder() }
@@ -6919,18 +6927,11 @@ local function smartUnstuck(targetPos, attempt)
 		local sideDir = distL >= distR and leftDir or rightDir
 
 		hum:MoveTo(cur + sideDir * 9)
-		task.wait(0.25)
-		hum:MoveTo(targetPos)
-	elseif attempt == 2 then
-		-- Попытка 2: один прыжок через бордюр/порог
-		disableJumpRequests()
+		task.wait(0.22)
 		hum:MoveTo(targetPos)
 	else
-		-- Попытка 3+: плавный пологий пандус поверх препятствия (подъём шагом)
-		local overPos = cur + dir * math.min(20, math.max(12, flatDiff.Magnitude)) + Vector3.new(0, 5.5, 0)
-		spawnInvisibleRamp(cur, overPos)
-		hum:MoveTo(overPos)
-		task.wait(0.35)
+		-- Попытка 2+: один прыжок через порог/ступеньку
+		disableJumpRequests()
 		hum:MoveTo(targetPos)
 	end
 end
@@ -6968,7 +6969,8 @@ local function walkTo(target, timeout, range)
 			if not dt then break end
 
 			local rp = getRootPart()
-			if rp then
+			local hum = getHumanoid()
+			if rp and hum and hum:GetState() ~= Enum.HumanoidStateType.Climbing then
 				if (rp.Position - lastCheckPos).Magnitude < 0.15 then
 					stuckAccum += dt
 					if stuckAccum >= 0.35 then
@@ -6980,6 +6982,9 @@ local function walkTo(target, timeout, range)
 					stuckAccum = 0
 					unstuckAttempt = 0
 				end
+				lastCheckPos = rp.Position
+			elseif rp then
+				stuckAccum = 0
 				lastCheckPos = rp.Position
 			end
 
@@ -7232,21 +7237,44 @@ do
 				end
 			end
 
-			-- Если точка маршрута ощутимо выше -> сразу ставим невидимую рампу-лесенку
-			if waypoint.Position.Y > position2.Y + 2.8 and distanceTo(waypoint.Position, true) <= 45 then
-				spawnInvisibleRamp(position2, waypoint.Position)
-			end
-
 			getHumanoid():MoveTo(waypoint.Position)
 			local unstuckTries = 0
+			local autoGliderOpened = false
 
 			while distanceTo(waypoint.Position, true) > 4 do
 				local dt = RunService.Heartbeat:Wait()
-				if not dt or getHumanoid().Health <= 0 then
+				local hum = getHumanoid()
+				if not dt or not hum or hum.Health <= 0 then
 					break
 				end
 
-				if not (distanceTo(position2) < 0.12) then
+				local curState = hum:GetState()
+				local curPos = getRootPart().Position
+				local dropY = curPos.Y - waypoint.Position.Y
+
+				-- Авто-парашют/глайдер на длинных спусках (перепад Y > 25)
+				if curState == Enum.HumanoidStateType.Freefall and dropY > 25 and not autoGliderOpened then
+					if localPlayer.Character and not localPlayer.Character:FindFirstChild("Glider") and not localPlayer.Character:FindFirstChild("Parachute") then
+						autoGliderOpened = true
+						pcall(function()
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.Space)
+						end)
+						hum:MoveTo(waypoint.Position)
+					end
+				elseif autoGliderOpened and (dropY < 8 or curState ~= Enum.HumanoidStateType.Freefall) then
+					autoGliderOpened = false
+					if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
+						pcall(function()
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.Space)
+						end)
+					end
+				end
+
+				if curState == Enum.HumanoidStateType.Climbing then
+					stuckTime = 0
+				elseif not (distanceTo(position2) < 0.12) then
 					stuckTime = 0
 				else
 					stuckTime += dt
@@ -7262,7 +7290,7 @@ do
 					end
 				end
 
-				position2 = getRootPart().Position
+				position2 = curPos
 			end
 		end
 	end
@@ -7273,6 +7301,12 @@ do
 				state.stopface = true
 			else
 				error("return", 0)
+			end
+
+			if not state.killingOnWay and state.killMobsOnWay and label ~= "Stick Bug" and label ~= "Crab Platform" and label ~= "Crab Approach" and label ~= "Tunnel Bear" and label ~= "King Beetle" then
+				state.killingOnWay = true
+				pcall(state.killMobsOnWay, 95)
+				state.killingOnWay = nil
 			end
 
 			if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
@@ -7316,10 +7350,36 @@ do
 
 			if getFieldAt(getRootPart().Position) ~= currentField then
 				local field = getFieldAt(getRootPart().Position)
-				logger.warn("Failed to move to", currentFieldName)
-				logger.warn("Player field", field and field.Name or "nil")
+				state.fieldFailCount = state.fieldFailCount or {}
+				state.lastFieldWarn = state.lastFieldWarn or {}
+				local fKey = tostring(currentFieldName)
+				local fails = (state.fieldFailCount[fKey] or 0) + 1
+				state.fieldFailCount[fKey] = fails
+
+				local nowT = os.clock()
+				if not state.lastFieldWarn[fKey] or nowT - state.lastFieldWarn[fKey] >= 4 then
+					state.lastFieldWarn[fKey] = nowT
+					logger.warn(string.format("Failed to move to %s (x%d) | Player field: %s", fKey, fails, field and field.Name or "nil"))
+				end
+
+				if fails >= 3 and cfg.vars.movement ~= "Tween" then
+					state.fieldFailCount[fKey] = 0
+					logger.log("Fallback route via Red Cannon ->", fKey)
+					pcall(function()
+						useToyAt("Red Cannon", "Fire the Red Cannon")
+						task.wait(0.8)
+						input.prepareInput()
+						input.pressKey(Enum.KeyCode.Space)
+						getHumanoid():MoveTo(position)
+						task.wait(1.2)
+						waitForLanding()
+					end)
+				end
 				error("return", 0)
 			else
+				if state.fieldFailCount then
+					state.fieldFailCount[tostring(currentFieldName)] = 0
+				end
 				state.stopface = nil
 			end
 		end
@@ -45156,6 +45216,25 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 	end
 
 	reportStatus = function(laststatus, lastfield)
+		if uiParts and uiParts.mainTitle then
+			local mode = "IDLE"
+			if state.honeystormUntil and os.clock() < state.honeystormUntil then
+				mode = "HONEYSTORM"
+			elseif state.killingOnWay then
+				mode = "ON-WAY"
+			elseif laststatus == 1 then
+				mode = lastfield and ("FARM: " .. tostring(lastfield)) or "FARM"
+			elseif laststatus == 2 then
+				mode = "CONVERT"
+			elseif laststatus == 3 then
+				mode = "BOSS/COMBAT"
+			end
+			local base = (uiParts.baseTitle and tostring(uiParts.baseTitle)) or "FUFLIK MACRO"
+			pcall(function()
+				uiParts.mainTitle.Text = base .. " | " .. mode
+			end)
+		end
+
 		if not (not cfg.webhook.graph and not cfg.webhook.dashboard or not discord.hourstart) then
 			if not (not laststatus or discord.laststatus == laststatus) then
 				local hourstart = discord.hourstart
@@ -52836,7 +52915,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						if not (not quest or not (not quest.Hidden and not ((not autoquest.xmas or quest.Theme ~= "Xmas") and quest.Theme == "Xmas"))) then
 							local npc = quest.NPC
 
-							if not (not npc or (npc ~= "Black Bear" or not (not quest.Repeatable and autoquest.blackbear)) and (npc ~= "Mother Bear" or not autoquest.motherbear) and (npc ~= "Panda Bear" or not autoquest.pandabear) and (npc ~= "Science Bear" or not autoquest.sciencebear) and (npc ~= "Dapper Bear" or not autoquest.dapperbear) and (npc ~= "Onett" or not autoquest.onett) and (npc ~= "Spirit Bear" or not autoquest.spiritbear) and (npc ~= "Black Bear" or not quest.Repeatable or not autoquest.blackbear2) and (npc ~= "Brown Bear" or not autoquest.brownbear) and (npc ~= "Bucko Bee" or not autoquest.buckobee) and (npc ~= "Riley Bee" or not autoquest.rileybee) and (npc ~= "Honey Bee" or not autoquest.honeybee) and (npc ~= "Polar Bear" or not autoquest.polarbear) and (npc ~= "Stick Bug" or not autoquest.stickbug) and (not string.find(npc, "Gummy Bear") or not autoquest.gummybear) and (not string.find(npc, "Bee Bear") or not autoquest.beebear)) then
+							if not (not npc or (npc ~= "Black Bear" or not (not quest.Repeatable and autoquest.blackbear)) and (npc ~= "Mother Bear" or not autoquest.motherbear) and (npc ~= "Panda Bear" or not autoquest.pandabear) and (npc ~= "Science Bear" or not autoquest.sciencebear) and (npc ~= "Dapper Bear" or not autoquest.dapperbear) and (npc ~= "Onett" or not autoquest.onett) and (npc ~= "Spirit Bear" or not autoquest.spiritbear) and (npc ~= "Black Bear" or not quest.Repeatable or not autoquest.blackbear2) and (npc ~= "Brown Bear" or not autoquest.brownbear) and (npc ~= "Bucko Bee" or not autoquest.buckobee) and (npc ~= "Riley Bee" or not autoquest.rileybee) and (npc ~= "Honey Bee" or not autoquest.honeybee) and (npc ~= "Polar Bear" or not autoquest.polarbear) and (npc ~= "Stick Bug" or not autoquest.stickbug) and (not string.find(type(npc) == "string" and npc or "", "Gummy Bear") or not autoquest.gummybear) and (not string.find(type(npc) == "string" and npc or "", "Bee Bear") or not autoquest.beebear)) then
 								local progress = secureCall(gameApi.Quests.Progress, nil, quest.Name, questCache)
 
 								if not (not progress or type(progress) ~= "table") then
@@ -53080,7 +53159,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 							if not (not quest or not (not quest.Hidden and not ((not autoquest.xmas or quest.Theme ~= "Xmas") and quest.Theme == "Xmas"))) then
 								local npc = quest.NPC
 
-								if not (not npc or (npc ~= "Black Bear" or not (not quest.Repeatable and autoquest.blackbear)) and (npc ~= "Mother Bear" or not autoquest.motherbear) and (npc ~= "Panda Bear" or not autoquest.pandabear) and (npc ~= "Science Bear" or not autoquest.sciencebear) and (npc ~= "Dapper Bear" or not autoquest.dapperbear) and (npc ~= "Onett" or not autoquest.onett) and (npc ~= "Spirit Bear" or not autoquest.spiritbear) and (npc ~= "Black Bear" or not quest.Repeatable or not autoquest.blackbear2) and (npc ~= "Brown Bear" or not autoquest.brownbear) and (npc ~= "Bucko Bee" or not autoquest.buckobee) and (npc ~= "Riley Bee" or not autoquest.rileybee) and (npc ~= "Honey Bee" or not autoquest.honeybee) and (npc ~= "Polar Bear" or not autoquest.polarbear) and (npc ~= "Stick Bug" or not autoquest.stickbug) and (not string.find(npc, "Gummy Bear") or not autoquest.gummybear) and (not string.find(npc, "Bee Bear") or not autoquest.beebear)) then
+								if not (not npc or (npc ~= "Black Bear" or not (not quest.Repeatable and autoquest.blackbear)) and (npc ~= "Mother Bear" or not autoquest.motherbear) and (npc ~= "Panda Bear" or not autoquest.pandabear) and (npc ~= "Science Bear" or not autoquest.sciencebear) and (npc ~= "Dapper Bear" or not autoquest.dapperbear) and (npc ~= "Onett" or not autoquest.onett) and (npc ~= "Spirit Bear" or not autoquest.spiritbear) and (npc ~= "Black Bear" or not quest.Repeatable or not autoquest.blackbear2) and (npc ~= "Brown Bear" or not autoquest.brownbear) and (npc ~= "Bucko Bee" or not autoquest.buckobee) and (npc ~= "Riley Bee" or not autoquest.rileybee) and (npc ~= "Honey Bee" or not autoquest.honeybee) and (npc ~= "Polar Bear" or not autoquest.polarbear) and (npc ~= "Stick Bug" or not autoquest.stickbug) and (not string.find(type(npc) == "string" and npc or "", "Gummy Bear") or not autoquest.gummybear) and (not string.find(type(npc) == "string" and npc or "", "Bee Bear") or not autoquest.beebear)) then
 									local progress = secureCall(gameApi.Quests.Progress, nil, quest.Name, questCache)
 
 									if not (not progress or type(progress) ~= "table") then
@@ -56574,8 +56653,8 @@ do
 					if not cfg.stickbug.maintain or not buffs.NymphBlessing or buffs.NymphBlessing.Text.Text ~= "x250" or buffs.NymphBlessing.Percent.Size.Y.Scale < 0.1 then
 						if not cfg.stickbug.tickets and not getTimer("Stick Bug") then
 							local freeEntryTime = gameApi:Cache({ "SystemTimes", "StickBugFreeEntry" })
-							if not (not freeEntryTime or not (workspace:GetServerTimeNow() - freeEntryTime < 79200)) then
-								setTimer("Stick Bug", os.time() + (79200 - (workspace:GetServerTimeNow() - freeEntryTime)))
+							if not (not freeEntryTime or not (workspace:GetServerTimeNow() - freeEntryTime < 129600)) then
+								setTimer("Stick Bug", os.time() + (129600 - (workspace:GetServerTimeNow() - freeEntryTime)))
 								return
 							end
 						end
@@ -56598,6 +56677,20 @@ do
 								pcall(goToField)
 							end
 							climbToPlatform(stickBug.Platform.Position, "Stick Bug", false)
+							local sbDy = stickBug.Platform.Position.Y - (getRootPart() and getRootPart().Position.Y or 0)
+							if sbDy > 6 then
+								logger.warn(string.format("Stick Bug climb short (dy=%.1f), retrying via Pine Tree", sbDy))
+								setField("Pine Tree Forest")
+								pcall(goToField)
+								climbToPlatform(stickBug.Platform.Position, "Stick Bug", false)
+								sbDy = stickBug.Platform.Position.Y - (getRootPart() and getRootPart().Position.Y or 0)
+								if sbDy > 6 then
+									logger.warn(string.format("Stick Bug unreachable (dy=%.1f), retry in 1h", sbDy))
+									clearClimbRamps()
+									setTimer("Stick Bug", os.time() + 3600)
+									return
+								end
+							end
 						end
 						local npc = localPlayer.PlayerGui.ScreenGui.NPC
 						input:open(npc, "Stick Bug", "NPCs", stickBug)
@@ -56721,7 +56814,7 @@ do
 								end
 
 								if not (not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9)) then
-									setTimer("Stick Bug", os.time() + 79200)
+									setTimer("Stick Bug", os.time() + 129600)
 									stickBugChallenge()
 								else
 									setTimer("Stick Bug", os.time() + 3600)
@@ -59055,6 +59148,55 @@ do
 			return true
 		end
 
+		state.killMobsOnWay = function(maxDist)
+			if not cfg.autofarm.enabled then return end
+			local rp = getRootPart()
+			if not rp then return end
+			local now = os.clock()
+			if state.lastOnWayCheck and now - state.lastOnWayCheck < 3 then
+				return
+			end
+			state.lastOnWayCheck = now
+			maxDist = maxDist or 95
+
+			local combat = cfg.combat
+			local bees = state.bees or 0
+			local savedField = currentFieldName
+
+			local candidates = {
+				{ combat.killLadybug and true, "MushroomBush" },
+				{ combat.killLadybug and true, "Ladybug Bush", "Rhino Bush" },
+				{ combat.killRhinoBeetle and true, "Rhino Bush", "Ladybug Bush" },
+				{ combat.killRhinoBeetle and true, "Rhino Cave 1" },
+				{ combat.killRhinoBeetle and bees >= 5, "Rhino Cave 2", "Rhino Cave 3" },
+				{ combat.killLadybug and bees >= 5, "Ladybug Bush 2", "Ladybug Bush 3" },
+				{ combat.killSpider and bees >= 5, "Spider Cave" },
+				{ combat.killRhinoBeetle and bees >= 10, "PineappleBeetle", "PineappleMantis1" },
+				{ combat.killMantis and bees >= 10, "PineappleMantis1", "PineappleBeetle" },
+				{ combat.killScorpion and bees >= 15, "RoseBush", "RoseBush2" },
+				{ combat.killMantis and bees >= 15, "ForestMantis1", "ForestMantis2" },
+				{ combat.killWerewolf and bees >= 15, "WerewolfCave" },
+			}
+
+			local killedAny = false
+			for _, entry in ipairs(candidates) do
+				if entry[1] then
+					local sp = monsterSpawners[entry[2]]
+					if sp and not mobCooldown(sp) then
+						local f = sp.Name == "WerewolfCave" and workspace.FlowerZones["Cactus Field"] or getFieldAt(sp.Position)
+						if f and availableFields[f.Name] and distanceTo(sp.Position, true) <= maxDist then
+							pcall(v131, entry[2], entry[3])
+							killedAny = true
+						end
+					end
+				end
+			end
+
+			if killedAny and savedField then
+				setField(savedField)
+			end
+		end
+
 		v128 = function()
 			if not ((not cfg.puffshrooms.enabled or not findPuffshroom()) and (not cfg.sprouts.enabled or not findSprout())) then
 				return
@@ -59568,7 +59710,7 @@ do
 						if not (not v136 or not (not v136.Hidden and not ((not autoquest.xmas or v136.Theme ~= "Xmas") and v136.Theme == "Xmas"))) then
 							local npc = v136.NPC
 
-							if not (not npc or (npc ~= "Black Bear" or not (not v136.Repeatable and autoquest.blackbear)) and (npc ~= "Mother Bear" or not autoquest.motherbear) and (npc ~= "Panda Bear" or not autoquest.pandabear) and (npc ~= "Science Bear" or not autoquest.sciencebear) and (npc ~= "Dapper Bear" or not autoquest.dapperbear) and (npc ~= "Onett" or not autoquest.onett) and (npc ~= "Spirit Bear" or not autoquest.spiritbear) and (npc ~= "Black Bear" or not v136.Repeatable or not autoquest.blackbear2) and (npc ~= "Brown Bear" or not autoquest.brownbear) and (npc ~= "Bucko Bee" or not autoquest.buckobee) and (npc ~= "Riley Bee" or not autoquest.rileybee) and (npc ~= "Honey Bee" or not autoquest.honeybee) and (npc ~= "Polar Bear" or not autoquest.polarbear) and (npc ~= "Stick Bug" or not autoquest.stickbug) and (not string.find(npc, "Gummy Bear") or not autoquest.gummybear) and (not string.find(npc, "Bee Bear") or not autoquest.beebear)) then
+							if not (not npc or (npc ~= "Black Bear" or not (not v136.Repeatable and autoquest.blackbear)) and (npc ~= "Mother Bear" or not autoquest.motherbear) and (npc ~= "Panda Bear" or not autoquest.pandabear) and (npc ~= "Science Bear" or not autoquest.sciencebear) and (npc ~= "Dapper Bear" or not autoquest.dapperbear) and (npc ~= "Onett" or not autoquest.onett) and (npc ~= "Spirit Bear" or not autoquest.spiritbear) and (npc ~= "Black Bear" or not v136.Repeatable or not autoquest.blackbear2) and (npc ~= "Brown Bear" or not autoquest.brownbear) and (npc ~= "Bucko Bee" or not autoquest.buckobee) and (npc ~= "Riley Bee" or not autoquest.rileybee) and (npc ~= "Honey Bee" or not autoquest.honeybee) and (npc ~= "Polar Bear" or not autoquest.polarbear) and (npc ~= "Stick Bug" or not autoquest.stickbug) and (not string.find(type(npc) == "string" and npc or "", "Gummy Bear") or not autoquest.gummybear) and (not string.find(type(npc) == "string" and npc or "", "Bee Bear") or not autoquest.beebear)) then
 								local v137 = secureCall(gameApi.Quests.Progress, nil, v136.Name, v134)
 
 								if not (not v137 or type(v137) ~= "table") then
