@@ -4594,7 +4594,16 @@ do
 		local selectedTier = cfg.amulet[amuletKey .. "3"]
 
 		if not state.amulets then
-			state.amulets = HttpService:JSONDecode(game:HttpGet(getUrl("amulets.json")))
+			local okAm, rawAm = pcall(function()
+				return game:HttpGet(getUrl("amulets.json"))
+			end)
+			if okAm and type(rawAm) == "string" then
+				local okDec, decAm = pcall(HttpService.JSONDecode, HttpService, rawAm)
+				if okDec and type(decAm) == "table" then
+					state.amulets = decAm
+				end
+			end
+			state.amulets = state.amulets or {}
 		end
 
 		if text ~= "Stick Bug Amulet" then
@@ -5547,8 +5556,8 @@ do
 	end))
 
 	for _, child in ipairs(workspace.Planters:GetChildren()) do
-		if child.Name == "PlanterBulb" then
-			registerPlanterBulb(child)
+		if child.Name == "PlanterBulb" and child:FindFirstChild("Gui Attach") then
+			task.spawn(registerPlanterBulb, child)
 		end
 	end
 
@@ -7222,7 +7231,7 @@ local function setJumpPaths(enable)
 end
 
 local tweenTo
-local goTo, goToField, clearClimbRamps, climbToPlatform, buffs, pickBoostedField, tokenFilter, memoryMatch, handleAmuletPopup, autoStarAmulet, autoMoonAmulet, skipDialog
+local goTo, goToField, clearClimbRamps, climbToPlatform, climbWithLadder, buffs, pickBoostedField, tokenFilter, memoryMatch, handleAmuletPopup, autoStarAmulet, autoMoonAmulet, skipDialog
 local closePopups, claimHive, autoGiftedBasic, autoMutations, autoRoyalJelly, reportStatus, useToyTimed, farmState, nextMoveTime, tokenPriority
 local patterns, pickTarget, collectObject, collectTarget, farmStep, walkPattern, farmFor, setFacing, equipAccessory, equipCollector
 local getAggroMobs, findPlanter, planterRewards, useItems, doAntChallenge, windShrine, useBlender, useDispensers, bagPercent, shouldConvert
@@ -7764,6 +7773,108 @@ do
 		end
 		local rp = getRootPart()
 		return rp ~= nil and rp.Position.Y >= destPos.Y - 3.5
+	end
+
+	climbWithLadder = function(targetPos, label, needFieldFirst)
+		if cfg.vars.movement == "Tween" then
+			goTo(targetPos + Vector3.new(0, 6, 0), label)
+			return
+		end
+
+		if needFieldFirst and currentField and getFieldAt(getRootPart().Position) ~= currentField then
+			pcall(goToField)
+		end
+
+		local rp = getRootPart()
+		local hum = getHumanoid()
+		if not rp or not hum then return end
+
+		if rp.Position.Y >= targetPos.Y - 2.0 then
+			pcall(walkTo, Vector3.new(targetPos.X, rp.Position.Y, targetPos.Z), true, 6)
+			return
+		end
+
+		clearClimbRamps()
+
+		local cur = rp.Position
+		local footY = getFootY(rp, hum)
+		local targetTopY = targetPos.Y + 0.5
+		local dy = targetTopY - footY
+		if dy <= 1.0 then
+			pcall(walkTo, targetPos, true, 6)
+			return
+		end
+
+		local flatVec = Vector3.new(targetPos.X - cur.X, 0, targetPos.Z - cur.Z)
+		local dir = flatVec.Magnitude > 0.2 and flatVec.Unit or rp.CFrame.LookVector
+		dir = Vector3.new(dir.X, 0, dir.Z)
+		if dir.Magnitude < 0.05 then dir = Vector3.new(1, 0, 0) else dir = dir.Unit end
+
+		-- Ставим вертикальную невидимую лестницу (TrussPart) прямо перед персонажем
+		local ladderXZ = Vector3.new(cur.X + dir.X * 2.4, 0, cur.Z + dir.Z * 2.4)
+		local ladderH = math.clamp(dy + 4, 6, 220)
+		local ladderMidY = footY + ladderH * 0.5 - 1.0
+		local ladderPos = Vector3.new(ladderXZ.X, ladderMidY, ladderXZ.Z)
+
+		local ladder = Instance.new("TrussPart")
+		ladder.Name = "InvisibleLadder"
+		ladder.Anchored = true
+		ladder.CanCollide = true
+		ladder.CanQuery = false
+		ladder.CanTouch = false
+		ladder.CastShadow = false
+		ladder.Transparency = 1
+		ladder.Size = Vector3.new(4, ladderH, 2)
+		ladder.CFrame = CFrame.lookAt(ladderPos, Vector3.new(cur.X, ladderMidY, cur.Z))
+		ladder.Parent = getNavRampFolder()
+		table.insert(climbRamps, ladder)
+
+		-- Невидимый мостик наверху от лестницы до целевой точки
+		local topStart = Vector3.new(ladderXZ.X, targetTopY - 0.25, ladderXZ.Z)
+		local topEnd = Vector3.new(targetPos.X, targetTopY - 0.25, targetPos.Z)
+		local topDiff = topEnd - topStart
+		local topLen = topDiff.Magnitude
+		if topLen >= 2 and topLen <= 220 then
+			local bridge = Instance.new("Part")
+			bridge.Name = "InvisibleLadderBridge"
+			bridge.Anchored = true
+			bridge.CanCollide = true
+			bridge.CanQuery = false
+			bridge.CanTouch = false
+			bridge.CastShadow = false
+			bridge.Transparency = 1
+			bridge.Size = Vector3.new(8, 0.5, topLen + 6)
+			bridge.CFrame = CFrame.lookAt((topStart + topEnd) * 0.5, topEnd)
+			bridge.Parent = getNavRampFolder()
+			table.insert(climbRamps, bridge)
+		end
+
+		-- Поднимаемся по лестнице до нужной высоты
+		local climbStart = os.clock()
+		local climbTimeout = math.max(5, dy / 10 + 4)
+		local climbTarget = Vector3.new(ladderXZ.X + dir.X * 1.5, targetTopY + 3, ladderXZ.Z + dir.Z * 1.5)
+		while os.clock() - climbStart < climbTimeout do
+			rp = getRootPart()
+			hum = getHumanoid()
+			if not rp or not hum or hum.Health <= 0 then break end
+			if rp.Position.Y >= targetTopY + 0.5 then
+				break
+			end
+			hum:MoveTo(climbTarget)
+			RunService.Heartbeat:Wait()
+		end
+
+		-- Переходим по верхнему мостику на целевую точку
+		rp = getRootPart()
+		if rp and rp.Position.Y >= targetTopY - 2.5 then
+			pcall(walkTo, Vector3.new(targetPos.X, targetTopY + 2.5, targetPos.Z), true, 6)
+		end
+
+		-- Удаляем лестницу после подъёма
+		rp = getRootPart()
+		if rp and rp.Position.Y >= targetPos.Y - 2.0 then
+			clearClimbRamps()
+		end
 	end
 
 	climbToPlatform = function(platformPos, label, needFieldFirst)
@@ -57131,18 +57242,18 @@ do
 						if cfg.vars.movement == "Tween" then
 							goTo(stickBug.Platform.Position, "Stick Bug")
 						else
-							-- Подходим пешком к Strawberry Field (под горой Stick Bug), затем пологий подъём шагом
+							-- Подходим пешком к Strawberry Field (под горой Stick Bug), затем поднимаемся по невидимой лестнице (TrussPart)
 							if distanceTo(stickBug.Platform.Position, true) > 130 then
 								setField("Strawberry Field")
 								pcall(goToField)
 							end
-							climbToPlatform(stickBug.Platform.Position, "Stick Bug", false)
+							climbWithLadder(stickBug.Platform.Position, "Stick Bug", false)
 							local sbDy = stickBug.Platform.Position.Y - (getRootPart() and getRootPart().Position.Y or 0)
 							if sbDy > 6 then
-								logger.warn(string.format("Stick Bug climb short (dy=%.1f), retrying via Pine Tree", sbDy))
+								logger.warn(string.format("Stick Bug ladder short (dy=%.1f), retrying via Pine Tree", sbDy))
 								setField("Pine Tree Forest")
 								pcall(goToField)
-								climbToPlatform(stickBug.Platform.Position, "Stick Bug", false)
+								climbWithLadder(stickBug.Platform.Position, "Stick Bug", false)
 								sbDy = stickBug.Platform.Position.Y - (getRootPart() and getRootPart().Position.Y or 0)
 								if sbDy > 6 then
 									logger.warn(string.format("Stick Bug unreachable (dy=%.1f), retry in 1h", sbDy))
@@ -57400,10 +57511,10 @@ do
 						local inFieldXZ = myRp and math.abs(myRp.Position.X - position.X) <= (vector.X * 0.65) and math.abs(myRp.Position.Z - position.Z) <= (vector.Z * 0.65)
 						local onPlatform = inFieldXZ and myRp.Position.Y >= platY - 4
 						if not onPlatform then
-							-- Убираем потолок-платформу на время подъёма, чтобы персонаж не упирался в неё снизу головой!
+							-- Убираем потолок-платформу на время подъёма по вертикальной невидимой лестнице (TrussPart)
 							platform.CanCollide = false
 							platform.Position = Vector3.new(0, -500, 0)
-							climbToPlatform(targetStand, "Stickbug Platform", true)
+							climbWithLadder(targetStand, "Stickbug Platform", true)
 							platform.Position = Vector3.new(position.X, platY, position.Z)
 							platform.CanCollide = true
 						else
