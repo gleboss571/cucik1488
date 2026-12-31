@@ -6791,10 +6791,10 @@ local function findPath(from, to, useCannon, nodes, links)
 				local baseCost = currentG
 				local newCost
 
-				if not useCannon or link.label == "" or link.label == "Jump" or link.label == "Jump1" or link.label == "CoconutJump" or link.label == "MultiJump" or link.label == "Drop" or link.label == "Wait" or (from - to).magnitude < 300 then
+				if not useCannon or link.label == "" or link.label == "Jump" or link.label == "Jump1" or link.label == "CoconutJump" or link.label == "MultiJump" or link.label == "Drop" or link.label == "Wait" or (from - to).magnitude < 180 then
 					newCost = baseCost + (neighborPosition - currentPosition).magnitude
 				else
-					newCost = baseCost + (neighborPosition - currentPosition).magnitude * 0.75
+					newCost = baseCost + (neighborPosition - currentPosition).magnitude * 0.40
 				end
 
 				if not openSet[k] then
@@ -7251,24 +7251,33 @@ do
 				local curState = hum:GetState()
 				local curPos = getRootPart().Position
 				local dropY = curPos.Y - waypoint.Position.Y
+				local flatDist = distanceTo(waypoint.Position, true)
 
-				-- Авто-парашют/глайдер на длинных спусках (перепад Y > 25)
-				if curState == Enum.HumanoidStateType.Freefall and dropY > 25 and not autoGliderOpened then
+				-- Авто-парашют/глайдер: открывается раньше (dropY > 12) и держит курс каждый кадр без кручения
+				if curState == Enum.HumanoidStateType.Freefall and dropY > 12 and flatDist > 12 and not autoGliderOpened then
 					if localPlayer.Character and not localPlayer.Character:FindFirstChild("Glider") and not localPlayer.Character:FindFirstChild("Parachute") then
 						autoGliderOpened = true
 						pcall(function()
+							if UserInputService.MouseIcon == "rbxasset://textures/MouseLockedCursor.png" then
+								input.prepareInput()
+								input.pressKey(Enum.KeyCode.LeftShift)
+							end
 							input.prepareInput()
 							input.pressKey(Enum.KeyCode.Space)
 						end)
 						hum:MoveTo(waypoint.Position)
 					end
-				elseif autoGliderOpened and (dropY < 8 or curState ~= Enum.HumanoidStateType.Freefall) then
-					autoGliderOpened = false
-					if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
-						pcall(function()
-							input.prepareInput()
-							input.pressKey(Enum.KeyCode.Space)
-						end)
+				elseif autoGliderOpened then
+					if dropY < 5 or flatDist < 10 or curState ~= Enum.HumanoidStateType.Freefall then
+						autoGliderOpened = false
+						if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
+							pcall(function()
+								input.prepareInput()
+								input.pressKey(Enum.KeyCode.Space)
+							end)
+						end
+					else
+						hum:MoveTo(waypoint.Position)
 					end
 				end
 
@@ -7364,16 +7373,22 @@ do
 
 				if fails >= 3 and cfg.vars.movement ~= "Tween" then
 					state.fieldFailCount[fKey] = 0
-					logger.log("Fallback route via Red Cannon ->", fKey)
-					pcall(function()
-						useToyAt("Red Cannon", "Fire the Red Cannon")
-						task.wait(0.8)
-						input.prepareInput()
-						input.pressKey(Enum.KeyCode.Space)
-						getHumanoid():MoveTo(position)
-						task.wait(1.2)
-						waitForLanding()
-					end)
+					local curP = getRootPart() and getRootPart().Position
+					if curP and position.Y - curP.Y > 30 then
+						logger.log("Fallback giant smooth ramp ->", fKey)
+						pcall(climbToPlatform, position, fKey, false)
+					else
+						logger.log("Fallback route via Red Cannon ->", fKey)
+						pcall(function()
+							useToyAt("Red Cannon", "Fire the Red Cannon")
+							task.wait(0.8)
+							input.prepareInput()
+							input.pressKey(Enum.KeyCode.Space)
+							getHumanoid():MoveTo(position)
+							task.wait(1.2)
+							waitForLanding()
+						end)
+					end
 				end
 				error("return", 0)
 			else
@@ -58416,7 +58431,7 @@ do
 					logger.log("Killing Coconut Crab")
 					setField("Coconut Field")
 
-					if cfg.combat.crabmethod ~= "Tween" then
+					if cfg.combat.crabmethod ~= "Tween" and cfg.vars.movement ~= "Walk" then
 						goToField()
 						local now, v131, v132 = os.clock()
 						state.coconuts = 0
@@ -58518,7 +58533,7 @@ do
 							return
 						end
 					else
-						local vector2 = Vector3.new(-258, 106, 483)
+						local vector2 = Vector3.new(-258, 116, 483)
 						local platform = state.platform
 
 						if not platform then
@@ -58527,12 +58542,12 @@ do
 							platform.Anchored = true
 							platform.CanCollide = true
 							platform.Transparency = 1
-							platform.Size = vector + Vector3.new(10, 1, 10)
+							platform.Size = vector + Vector3.new(20, 1, 20)
 							platform.Position = vector2
 							platform.Parent = workspace
 						else
 							platform.Orientation = Vector3.new(0, 0, 0)
-							platform.Size = vector + Vector3.new(10, 1, 10)
+							platform.Size = vector + Vector3.new(20, 1, 20)
 							platform.Position = vector2
 						end
 
@@ -58597,7 +58612,7 @@ do
 								farmStep({
 									origin = vector2,
 									loot = true,
-									range = 30,
+									range = 35,
 									ignorefield = true,
 									ignoreflower = true,
 									checkheight = true,
