@@ -59028,11 +59028,31 @@ do
 							return
 						end
 					else
-						local vector2 = Vector3.new(-258, 116, 483)
-						local hoverSpot = vector2 + Vector3.new(0, 6, 0)
+						-- Точный центр Coconut Field из Studio: (-254.48, 68.97, 469.46), верх цветов = 70.97
+						-- Платформа на Y=98.5 (~27.5 стадов над цветами) + персонаж стоит на Y=102: краб не убегает и не достаёт
+						local vector2 = Vector3.new(-254.5, 98.5, 469.5)
+						local hoverSpot = Vector3.new(-254.5, 102.0, 469.5)
 						local crabHoverPos, crabHoverOri = nil, nil
+						local crabPad = nil
+
+						local function ensureCrabPad()
+							if not crabPad or not crabPad.Parent then
+								crabPad = Instance.new("Part")
+								crabPad.Name = "__CrabStandPad"
+								crabPad.Anchored = true
+								crabPad.CanCollide = true
+								crabPad.CanQuery = false
+								crabPad.CanTouch = false
+								crabPad.CastShadow = false
+								crabPad.Transparency = 1
+								crabPad.Size = Vector3.new(28, 1, 28)
+								crabPad.Position = vector2
+								crabPad.Parent = workspace
+							end
+						end
 
 						local function startCrabHover()
+							ensureCrabPad()
 							local rp = getRootPart()
 							local att = rp and rp:FindFirstChild("RootAttachment")
 							if not rp or not att then return end
@@ -59064,6 +59084,8 @@ do
 						local function stopCrabHover()
 							if crabHoverPos then pcall(function() crabHoverPos:Destroy() end) crabHoverPos = nil end
 							if crabHoverOri then pcall(function() crabHoverOri:Destroy() end) crabHoverOri = nil end
+							if crabPad and crabPad.Parent then pcall(function() crabPad:Destroy() end) end
+							crabPad = nil
 							stopMovement()
 							local hum = getHumanoid()
 							if hum and hum.Health > 0 then
