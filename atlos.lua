@@ -57068,7 +57068,7 @@ farmPuffshroom = function(v119)
 	error("return", 0)
 end
 
-local function lootStickBugField(fieldObj, maxSec)
+	local function lootStickBugField(fieldObj, maxSec)
 	if not fieldObj then
 		return
 	end
@@ -57078,6 +57078,7 @@ local function lootStickBugField(fieldObj, maxSec)
 	end
 	clearClimbRamps()
 	setField(fieldObj.Name)
+	logger.log("Looting Stick Bug tokens in", fieldObj.Name)
 
 	local fPos = fieldObj.Position
 	local halfX = fieldObj.Size.X * 0.5 + 18
@@ -57402,9 +57403,6 @@ do
 			local label = findMatch(availableFields, targetValue.Text, true)
 			if label then
 				setField(label)
-				if getFieldAt(getRootPart().Position) ~= currentField then
-					pcall(goToField)
-				end
 			end
 
 			local waitModel = os.clock()
@@ -57462,6 +57460,12 @@ do
 				platform.Orientation = Vector3.new(0, 0, 0)
 				platform.Size = Vector3.new(200, 1, 200)
 			end
+
+			-- Сразу летим твином НА платформу над полем (даже в Walk Mode), чтобы не заходить на землю и не получать урон!
+			local startPlatY = math.max(position.Y + 30, humanoidRootPart.Position.Y + 24)
+			platform.Position = Vector3.new(position.X, startPlatY, position.Z)
+			platform.CanCollide = true
+			pcall(tweenTo, Vector3.new(position.X, startPlatY + 4, position.Z))
 
 			threads:Cancel("stickbugfield")
 
@@ -57596,23 +57600,11 @@ do
 						local myRp = getRootPart()
 						local inFieldXZ = myRp and math.abs(myRp.Position.X - position.X) <= (vector.X * 0.65) and math.abs(myRp.Position.Z - position.Z) <= (vector.Z * 0.65)
 						local onPlatform = inFieldXZ and myRp.Position.Y >= platY - 4
-						if not onPlatform then
-							-- Убираем потолок-платформу на время подъёма по вертикальной невидимой лестнице (TrussPart)
-							platform.CanCollide = false
-							platform.Position = Vector3.new(0, -500, 0)
-							climbWithLadder(targetStand, "Stickbug Platform", true)
-							platform.Position = Vector3.new(position.X, platY, position.Z)
-							platform.CanCollide = true
-						else
-							platform.Position = Vector3.new(position.X, platY, position.Z)
-							platform.CanCollide = true
-							if cfg.stickbug.circle or distanceTo(targetStand, true) > 26 then
-								if cfg.vars.movement == "Tween" then
-									goTo(targetStand + Vector3.new(0, 4, 0), "Stickbug Platform")
-								else
-									pcall(walkTo, targetStand, true, 6)
-								end
-							end
+						platform.Position = Vector3.new(position.X, platY, position.Z)
+						platform.CanCollide = true
+						if not onPlatform or cfg.stickbug.circle or distanceTo(targetStand, true) > 26 then
+							-- Как в Tween Mode: всегда встаём на платформу через tweenTo, даже если выбран Walk Mode
+							pcall(tweenTo, targetStand + Vector3.new(0, 4, 0))
 						end
 
 						local stickBug = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Stick Bug"]
@@ -57654,7 +57646,7 @@ do
 								local fieldCenter = position + Vector3.new(0, 3, 0)
 								local clampedX = math.clamp(position2.X, fieldCenter.X - vector.X / 2, fieldCenter.X + vector.X / 2)
 								local clampedZ = math.clamp(position2.Z, fieldCenter.Z - vector.Z / 2, fieldCenter.Z + vector.Z / 2)
-								goTo(Vector3.new(clampedX, fieldCenter.Y, clampedZ), label)
+								pcall(goTo, Vector3.new(clampedX, fieldCenter.Y, clampedZ), label)
 							end
 
 							if not (not cfg.autofarm.autosprinkler or farmState.field == label) then
