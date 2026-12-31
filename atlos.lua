@@ -59029,63 +59029,70 @@ do
 						end
 					else
 						local vector2 = Vector3.new(-258, 116, 483)
-						local platform = state.platform
-						local platSize = Vector3.new(vector.X + 40, 2, vector.Z + 40)
+						local hoverSpot = vector2 + Vector3.new(0, 6, 0)
+						local crabHoverPos, crabHoverOri = nil, nil
 
-						if not platform then
-							platform = Instance.new("Part")
-							state.platform = platform
-							platform.Anchored = true
-							platform.CanCollide = true
-							platform.Transparency = 1
-							platform.Size = platSize
-							platform.Position = vector2
-							platform.Parent = workspace
-						else
-							platform.Orientation = Vector3.new(0, 0, 0)
-							platform.Size = platSize
-							platform.CanCollide = true
-							platform.Position = vector2
-						end
-
-						local function landOnCrabPlatform()
-							local targetTop = vector2 + Vector3.new(0, 4.5, 0)
-							pcall(tweenTo, targetTop, true)
-							local char = localPlayer.Character
+						local function startCrabHover()
 							local rp = getRootPart()
+							local att = rp and rp:FindFirstChild("RootAttachment")
+							if not rp or not att then return end
+							if crabHoverPos and crabHoverPos.Parent == rp then
+								crabHoverPos.Position = hoverSpot
+								return
+							end
+							if crabHoverPos then pcall(function() crabHoverPos:Destroy() end) end
+							if crabHoverOri then pcall(function() crabHoverOri:Destroy() end) end
+							crabHoverPos = Instance.new("AlignPosition")
+							crabHoverPos.Name = "__CrabHoverPos"
+							crabHoverPos.Mode = Enum.PositionAlignmentMode.OneAttachment
+							crabHoverPos.Attachment0 = att
+							crabHoverPos.MaxForce = math.huge
+							crabHoverPos.MaxVelocity = 65
+							crabHoverPos.Responsiveness = 16
+							crabHoverPos.Position = hoverSpot
+							crabHoverPos.Parent = rp
+
+							crabHoverOri = Instance.new("AlignOrientation")
+							crabHoverOri.Name = "__CrabHoverOri"
+							crabHoverOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
+							crabHoverOri.Attachment0 = att
+							crabHoverOri.RigidityEnabled = true
+							crabHoverOri.CFrame = CFrame.new(rp.Position, rp.Position + Vector3.new(rp.CFrame.LookVector.X, 0, rp.CFrame.LookVector.Z))
+							crabHoverOri.Parent = rp
+						end
+
+						local function stopCrabHover()
+							if crabHoverPos then pcall(function() crabHoverPos:Destroy() end) crabHoverPos = nil end
+							if crabHoverOri then pcall(function() crabHoverOri:Destroy() end) crabHoverOri = nil end
+							stopMovement()
 							local hum = getHumanoid()
-							if char then
-								for _, part in ipairs(char:GetDescendants()) do
-									if part:IsA("BasePart") and (part.Name == "HumanoidRootPart" or part.Name == "UpperTorso" or part.Name == "LowerTorso" or part.Name == "Torso" or part.Name == "Head") then
-										part.CanCollide = true
-									end
-								end
-							end
-							if rp then
-								rp.AssemblyLinearVelocity = Vector3.zero
-								rp.CFrame = CFrame.new(targetTop)
-							end
 							if hum and hum.Health > 0 then
-								hum:ChangeState(Enum.HumanoidStateType.Running)
+								pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
 							end
 						end
+
+						if state.platform then
+							pcall(function() state.platform:Destroy() end)
+							state.platform = nil
+						end
+						clearClimbRamps()
 
 						if cfg.vars.movement == "Tween" then
 							if distanceTo(vector2) > 50 then
 								goTo(Vector3.new(-450, 123, 483), "Crab Wait")
 								task.wait(8)
 							end
-							goTo(vector2 + Vector3.new(0, 10, 0), "Crab Platform")
-						else
-							-- В Walk Mode залетаем на платформу над крабом через tweenTo и возвращаем коллизию, чтобы стоять на месте и не падать
-							landOnCrabPlatform()
+							goTo(hoverSpot, "Crab Platform")
 						end
+						-- Зависаем на месте прямо над крабом (без платформы и скачков вверх-вниз)
+						startCrabHover()
 						local now, v131 = os.clock()
 
 						while not v131 and os.clock() - now < 6 do
 							if not RunService.Heartbeat:Wait() then
 								break
 							end
+							startCrabHover()
 
 							for k in pairs(tracked.cococrab) do
 								local Target = k:FindFirstChild("Target")
@@ -59097,6 +59104,7 @@ do
 						end
 
 						if not v131 then
+							stopCrabHover()
 							toyUse.time.crab = os.clock()
 							v127()
 							return
@@ -59106,16 +59114,12 @@ do
 						reportStatus(3)
 
 						while not (not v131.Parent or getHumanoid().Health == 0) do
-							if not RunService.Heartbeat:Wait() then
+							if not task.wait(0.1) then
 								break
 							end
 
 							local ok2, result = pcall(function()
-								local y = vector2.Y
-
-								if getRootPart().Position.Y < y - 3 or distanceTo(vector2, true) > 45 then
-									landOnCrabPlatform()
-								end
+								startCrabHover()
 
 								local coconutCrab = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Coconut Crab"]
 								local coconutCrab2 = cfg.combat.starsaw and cfg.combat.wlstarsaw and cfg.combat.wlstarsaw["Coconut Crab"]
@@ -59123,15 +59127,6 @@ do
 								if not (not coconutCrab and not coconutCrab2 and not cfg.combat.craboil) then
 									useItems({ Skip = true, Stingers = coconutCrab, Starsaw = coconutCrab2, Oil = cfg.combat.craboil })
 								end
-
-								farmStep({
-									origin = vector2,
-									loot = true,
-									range = 35,
-									ignorefield = true,
-									ignoreflower = true,
-									checkheight = true,
-								})
 							end)
 
 							if not ok2 and result ~= "return" then
@@ -59140,8 +59135,8 @@ do
 							end
 						end
 
-						platform:Destroy()
-						state.platform = nil
+						-- Краб убит -> отвисаем и падаем на поле лутать токены
+						stopCrabHover()
 						clearClimbRamps()
 						local ok2 = nil
 
