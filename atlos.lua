@@ -7576,11 +7576,18 @@ do
 			end
 
 			if cfg.vars.movement ~= "Tween" then
-				local curF = getFieldAt(getRootPart().Position)
-				local curP = getRootPart() and getRootPart().Position
-				if currentFieldName == "Pine Tree Forest" and ((curF and curF.Name == "Pineapple Patch") or (curP and position.Y - curP.Y > 12)) then
-					logger.log("Direct smooth climb -> Pine Tree Forest")
-					pcall(climbToPlatform, position, currentFieldName, false)
+				local rc = workspace.Toys:FindFirstChild("Red Cannon")
+				local canonOk = cfg.vars.cannon and (not state.bees or state.bees >= 25) and rc ~= nil
+				-- От хайва/рядом с Red Cannon всегда летим через пушку, если для этого поля есть handler
+				if canonOk and handlers[currentFieldName] and distanceTo(rc.Platform.Position, true) < 220 and distanceTo(position, true) > 150 then
+					if distanceTo(rc.Platform.Position, true) > 12 then
+						pcall(travelTo, rc.Platform.Position, "Red Cannon")
+					end
+					pcall(handlers[currentFieldName], position)
+					waitForLanding()
+					if getFieldAt(getRootPart().Position) ~= currentField then
+						travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
+					end
 				else
 					travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
 				end
@@ -57102,13 +57109,62 @@ farmPuffshroom = function(v119)
 	error("return", 0)
 end
 
-	local function lootStickBugField(fieldObj, maxSec)
+local sbHoverPos, sbHoverOri = nil, nil
+local function stopStickBugHover()
+	if sbHoverPos then
+		pcall(function() sbHoverPos:Destroy() end)
+		sbHoverPos = nil
+	end
+	if sbHoverOri then
+		pcall(function() sbHoverOri:Destroy() end)
+		sbHoverOri = nil
+	end
+	stopMovement()
+	local hum = getHumanoid()
+	if hum and hum.Health > 0 then
+		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+	end
+end
+
+local function updateStickBugHover(targetPos)
+	local rp = getRootPart()
+	local hum = getHumanoid()
+	if not rp or not hum or hum.Health <= 0 then return end
+	local att = rp:FindFirstChild("RootAttachment")
+	if not att then return end
+
+	if not sbHoverPos or sbHoverPos.Parent ~= rp then
+		stopStickBugHover()
+		sbHoverPos = Instance.new("AlignPosition")
+		sbHoverPos.Name = "__SBHoverPos"
+		sbHoverPos.Mode = Enum.PositionAlignmentMode.OneAttachment
+		sbHoverPos.Attachment0 = att
+		sbHoverPos.MaxForce = math.huge
+		sbHoverPos.MaxVelocity = 65
+		sbHoverPos.Responsiveness = 14
+		sbHoverPos.Position = targetPos
+		sbHoverPos.Parent = rp
+
+		sbHoverOri = Instance.new("AlignOrientation")
+		sbHoverOri.Name = "__SBHoverOri"
+		sbHoverOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		sbHoverOri.Attachment0 = att
+		sbHoverOri.RigidityEnabled = true
+		sbHoverOri.CFrame = CFrame.new(rp.Position, rp.Position + Vector3.new(rp.CFrame.LookVector.X, 0, rp.CFrame.LookVector.Z))
+		sbHoverOri.Parent = rp
+	else
+		sbHoverPos.Position = targetPos
+	end
+end
+
+local function lootStickBugField(fieldObj, maxSec)
 	if not fieldObj then
 		return
 	end
+	stopStickBugHover()
 	if state.platform then
-		state.platform.CanCollide = false
-		state.platform.Position = Vector3.new(0, -500, 0)
+		pcall(function() state.platform:Destroy() end)
+		state.platform = nil
 	end
 	clearClimbRamps()
 	setField(fieldObj.Name)
@@ -57490,10 +57546,9 @@ do
 			end
 			clearClimbRamps()
 
-			-- Держимся ровно на фиксированной безопасной высоте над полем (без улёта в небо при прыжках Стик Бага)
-			local lastCircleMove = 0
-			local hoverY = position.Y + 22
-			pcall(tweenTo, Vector3.new(position.X, hoverY, position.Z), true)
+			-- Держимся плавно и высоко над полем (один постоянный AlignPosition — без рывков, лагов и улёта в небо)
+			local hoverY = position.Y + 34
+			updateStickBugHover(Vector3.new(position.X, hoverY, position.Z))
 
 			threads:Cancel("stickbugfield")
 
@@ -57596,50 +57651,26 @@ do
 					end
 
 					if not v123 and not v126 then
-						-- Фиксированная безопасная высота над ПОЛЕМ (не зависит от прыжков Стик Бага в небо!)
-						local safeY = position.Y + 22
+						-- Высота строго выше Стик Бага, но без улёта в небо при его прыжках (34 стада над полем)
+						local safeY = position.Y + 34
 						local baseCenter = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position or position
 						local targetStand
 						if cfg.stickbug.circle then
-							-- Спокойный шаг по кругу раз в 0.75с (без бешенного вращения и лагов)
-							if os.clock() - lastCircleMove >= 0.75 then
-								lastCircleMove = os.clock()
-								if v124 == "d" then
-									targetStand = Vector3.new(baseCenter.X - 18, safeY, baseCenter.Z)
-									v124 = "l"
-								elseif v124 == "l" then
-									targetStand = Vector3.new(baseCenter.X, safeY, baseCenter.Z - 18)
-									v124 = "u"
-								elseif v124 == "u" then
-									targetStand = Vector3.new(baseCenter.X + 18, safeY, baseCenter.Z)
-									v124 = "r"
-								else
-									targetStand = Vector3.new(baseCenter.X, safeY, baseCenter.Z + 18)
-									v124 = "d"
-								end
-								targetStand = Vector3.new(
-									math.clamp(targetStand.X, position.X - vector.X * 0.45, position.X + vector.X * 0.45),
-									safeY,
-									math.clamp(targetStand.Z, position.Z - vector.Z * 0.45, position.Z + vector.Z * 0.45)
-								)
-								pcall(tweenTo, targetStand, true)
-							else
-								targetStand = Vector3.new(baseCenter.X, safeY, baseCenter.Z)
-								local myRp = getRootPart()
-								if myRp and math.abs(myRp.Position.Y - safeY) > 6 then
-									pcall(tweenTo, Vector3.new(myRp.Position.X, safeY, myRp.Position.Z), true)
-								end
-							end
+							-- Плавное кружение вокруг Стик Бага по окружности (без рывков и лагов)
+							local angle = os.clock() * 1.3
+							local r = 18
+							targetStand = Vector3.new(
+								math.clamp(baseCenter.X + math.cos(angle) * r, position.X - vector.X * 0.45, position.X + vector.X * 0.45),
+								safeY,
+								math.clamp(baseCenter.Z + math.sin(angle) * r, position.Z - vector.Z * 0.45, position.Z + vector.Z * 0.45)
+							)
 						else
 							local cx = math.clamp(baseCenter.X, position.X - vector.X * 0.45, position.X + vector.X * 0.45)
 							local cz = math.clamp(baseCenter.Z + 12, position.Z - vector.Z * 0.45, position.Z + vector.Z * 0.45)
 							targetStand = Vector3.new(cx, safeY, cz)
-							local myRp = getRootPart()
-							if (not myRp or distanceTo(targetStand, true) > 14 or math.abs(myRp.Position.Y - safeY) > 6) and (os.clock() - lastCircleMove >= 0.45) then
-								lastCircleMove = os.clock()
-								pcall(tweenTo, targetStand, true)
-							end
 						end
+
+						updateStickBugHover(targetStand)
 
 						local stickBug = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Stick Bug"]
 						local stickBug2 = cfg.combat.starsaw and cfg.combat.wlstarsaw and cfg.combat.wlstarsaw["Stick Bug"]
@@ -57647,13 +57678,8 @@ do
 						if not (not stickBug and not stickBug2) then
 							useItems({ Skip = true, Stingers = stickBug, Starsaw = stickBug2 })
 						end
-
-						if not cfg.stickbug.circle then
-							task.wait(0.15)
-						else
-							task.wait(0.1)
-						end
 					else
+						stopStickBugHover()
 						clearClimbRamps()
 
 						if v123 then
@@ -57718,6 +57744,7 @@ do
 			end
 
 			threads:Cancel("stickbugfield")
+			stopStickBugHover()
 			clearClimbRamps()
 
 			-- Финальный сбор лута после окончания Stick Bug Challenge
