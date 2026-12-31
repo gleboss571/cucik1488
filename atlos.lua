@@ -8311,10 +8311,44 @@ do
 	end
 
 	handlers.Night = function(waypoint)
-		task.wait(0.25)
-		disableJumpRequests()
-		getHumanoid():MoveTo(waypoint)
-		task.wait(1)
+		local rp = getRootPart()
+		local hum = getHumanoid()
+		if not rp or not hum then return end
+
+		local cur = rp.Position
+		local footY = getFootY(rp, hum)
+		local p1 = Vector3.new(cur.X, footY - 0.3, cur.Z)
+		local p2 = Vector3.new(waypoint.X, waypoint.Y - 2.6, waypoint.Z)
+		local diff = p2 - p1
+		local len = diff.Magnitude
+
+		if len >= 2 and len <= 80 then
+			local bridge = Instance.new("Part")
+			bridge.Name = "NightMMBridge"
+			bridge.Anchored = true
+			bridge.CanCollide = true
+			bridge.CanQuery = false
+			bridge.CanTouch = false
+			bridge.CastShadow = false
+			bridge.Transparency = 1
+			bridge.Size = Vector3.new(8, 0.5, len + 4)
+			bridge.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
+			bridge.Parent = getNavRampFolder()
+
+			local okWalk = pcall(walkTo, waypoint, true, 4)
+			if not okWalk then
+				hum:MoveTo(waypoint)
+				task.wait(0.8)
+			end
+			if bridge and bridge.Parent then
+				bridge:Destroy()
+			end
+		else
+			task.wait(0.15)
+			disableJumpRequests()
+			hum:MoveTo(waypoint)
+			task.wait(1)
+		end
 	end
 
 	handlers.BluePortal = function()
@@ -55849,7 +55883,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				end
 			end
 
-			if bees >= 30 and not (not cfg.memorymatch.night and v139 ~= "Match" or not (not not (value > 5000000) and (Lighting.ClockTime >= 19 or not not (Lighting.ClockTime <= 5)) and (cfg.vars.movement == "Tween" or not not (getHumanoid().WalkSpeed <= 50)))) then
+			if bees >= 30 and not (not cfg.memorymatch.night and v139 ~= "Match" or not (not not (value > 5000000) and (Lighting.ClockTime >= 19 or not not (Lighting.ClockTime <= 5)))) then
 				toyUse:Do("Night Memory Match")
 			end
 
@@ -57445,27 +57479,21 @@ do
 
 			logger.log("Fighting Stick Bug in", label)
 			setField(label)
-			local platform = state.platform
 			local now = os.clock()
 
-			if not platform then
-				platform = Instance.new("Part")
-				state.platform = platform
-				platform.Anchored = true
-				platform.CanCollide = true
-				platform.Transparency = 1
-				platform.Size = Vector3.new(200, 1, 200)
-				platform.Parent = workspace
-			else
-				platform.Orientation = Vector3.new(0, 0, 0)
-				platform.Size = Vector3.new(200, 1, 200)
+			-- Убираем невидимую платформу полностью (чтобы не биться об неё и не спамить коллизией)
+			if state.platform then
+				pcall(function()
+					state.platform:Destroy()
+				end)
+				state.platform = nil
 			end
+			clearClimbRamps()
 
-			-- Сразу летим твином НА платформу над полем (даже в Walk Mode), чтобы не заходить на землю и не получать урон!
-			local startPlatY = math.max(position.Y + 30, humanoidRootPart.Position.Y + 24)
-			platform.Position = Vector3.new(position.X, startPlatY, position.Z)
-			platform.CanCollide = true
-			pcall(tweenTo, Vector3.new(position.X, startPlatY + 4, position.Z))
+			-- Держимся ровно на фиксированной безопасной высоте над полем (без улёта в небо при прыжках Стик Бага)
+			local lastCircleMove = 0
+			local hoverY = position.Y + 22
+			pcall(tweenTo, Vector3.new(position.X, hoverY, position.Z), true)
 
 			threads:Cancel("stickbugfield")
 
@@ -57514,10 +57542,6 @@ do
 						if cfg.stickbug.loot and oldFieldObj then
 							-- Передаём старое поле в основной цикл для синхронного лута без гонки потоков
 							v123 = oldFieldObj
-							if platform then
-								platform.CanCollide = false
-								platform.Position = Vector3.new(0, -500, 0)
-							end
 							clearClimbRamps()
 							local waitLoot = os.clock()
 							while v123 and os.clock() - waitLoot < 12 do
@@ -57572,39 +57596,49 @@ do
 					end
 
 					if not v123 and not v126 then
-						local sbY = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position.Y or position.Y
-						local platY = math.max(position.Y + 30, sbY + 24)
-
+						-- Фиксированная безопасная высота над ПОЛЕМ (не зависит от прыжков Стик Бага в небо!)
+						local safeY = position.Y + 22
 						local baseCenter = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position or position
 						local targetStand
 						if cfg.stickbug.circle then
-							if v124 == "d" then
-								targetStand = Vector3.new(baseCenter.X - 20, platY, baseCenter.Z)
-								v124 = "l"
-							elseif v124 == "l" then
-								targetStand = Vector3.new(baseCenter.X, platY, baseCenter.Z - 20)
-								v124 = "u"
-							elseif v124 == "u" then
-								targetStand = Vector3.new(baseCenter.X + 20, platY, baseCenter.Z)
-								v124 = "r"
+							-- Спокойный шаг по кругу раз в 0.75с (без бешенного вращения и лагов)
+							if os.clock() - lastCircleMove >= 0.75 then
+								lastCircleMove = os.clock()
+								if v124 == "d" then
+									targetStand = Vector3.new(baseCenter.X - 18, safeY, baseCenter.Z)
+									v124 = "l"
+								elseif v124 == "l" then
+									targetStand = Vector3.new(baseCenter.X, safeY, baseCenter.Z - 18)
+									v124 = "u"
+								elseif v124 == "u" then
+									targetStand = Vector3.new(baseCenter.X + 18, safeY, baseCenter.Z)
+									v124 = "r"
+								else
+									targetStand = Vector3.new(baseCenter.X, safeY, baseCenter.Z + 18)
+									v124 = "d"
+								end
+								targetStand = Vector3.new(
+									math.clamp(targetStand.X, position.X - vector.X * 0.45, position.X + vector.X * 0.45),
+									safeY,
+									math.clamp(targetStand.Z, position.Z - vector.Z * 0.45, position.Z + vector.Z * 0.45)
+								)
+								pcall(tweenTo, targetStand, true)
 							else
-								targetStand = Vector3.new(baseCenter.X, platY, baseCenter.Z + 20)
-								v124 = "d"
+								targetStand = Vector3.new(baseCenter.X, safeY, baseCenter.Z)
+								local myRp = getRootPart()
+								if myRp and math.abs(myRp.Position.Y - safeY) > 6 then
+									pcall(tweenTo, Vector3.new(myRp.Position.X, safeY, myRp.Position.Z), true)
+								end
 							end
 						else
 							local cx = math.clamp(baseCenter.X, position.X - vector.X * 0.45, position.X + vector.X * 0.45)
 							local cz = math.clamp(baseCenter.Z + 12, position.Z - vector.Z * 0.45, position.Z + vector.Z * 0.45)
-							targetStand = Vector3.new(cx, platY, cz)
-						end
-
-						local myRp = getRootPart()
-						local inFieldXZ = myRp and math.abs(myRp.Position.X - position.X) <= (vector.X * 0.65) and math.abs(myRp.Position.Z - position.Z) <= (vector.Z * 0.65)
-						local onPlatform = inFieldXZ and myRp.Position.Y >= platY - 4
-						platform.Position = Vector3.new(position.X, platY, position.Z)
-						platform.CanCollide = true
-						if not onPlatform or cfg.stickbug.circle or distanceTo(targetStand, true) > 26 then
-							-- Как в Tween Mode: всегда встаём на платформу через tweenTo, даже если выбран Walk Mode
-							pcall(tweenTo, targetStand + Vector3.new(0, 4, 0))
+							targetStand = Vector3.new(cx, safeY, cz)
+							local myRp = getRootPart()
+							if (not myRp or distanceTo(targetStand, true) > 14 or math.abs(myRp.Position.Y - safeY) > 6) and (os.clock() - lastCircleMove >= 0.45) then
+								lastCircleMove = os.clock()
+								pcall(tweenTo, targetStand, true)
+							end
 						end
 
 						local stickBug = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Stick Bug"]
@@ -57615,18 +57649,11 @@ do
 						end
 
 						if not cfg.stickbug.circle then
-							farmStep({
-								origin = targetStand,
-								loot = true,
-								range = 30,
-								ignoreflower = true,
-								ignorefield = true,
-								checkheight = true,
-							})
+							task.wait(0.15)
+						else
+							task.wait(0.1)
 						end
 					else
-						platform.CanCollide = false
-						platform.Position = Vector3.new(0, -500, 0)
 						clearClimbRamps()
 
 						if v123 then
@@ -57691,10 +57718,6 @@ do
 			end
 
 			threads:Cancel("stickbugfield")
-			if platform then
-				platform.CanCollide = false
-				platform.Position = Vector3.new(0, -500, 0)
-			end
 			clearClimbRamps()
 
 			-- Финальный сбор лута после окончания Stick Bug Challenge
