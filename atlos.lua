@@ -56778,21 +56778,33 @@ do
 								end
 							end
 						end
-						-- Бесплатный спавн Stick Bug напрямую через SelectNPCOption (без зависающего диалога/QuestionBox)
-						if not cfg.stickbug.tickets then
+						-- Прямой спавн Stick Bug через SelectNPCOption (и бесплатный, и за 50 тикетов — без диалога и зависающего "Pay 50 Tickets?")
+						do
 							local evFolder = ReplicatedStorage:FindFirstChild("Events")
 							local selRemote = evFolder and evFolder:FindFirstChild("SelectNPCOption")
 							if selRemote then
+								local actionTag = cfg.stickbug.tickets and "StartPaidStickBugEvent" or "StartFreeStickBugEvent"
 								pcall(function()
 									selRemote:FireServer("StartFreeStickBugEvent")
 								end)
 								local waitSb = os.clock()
-								while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitSb < 4 do
+								while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitSb < 2 do
 									RunService.Heartbeat:Wait()
+								end
+								if cfg.stickbug.tickets and (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) then
+									pcall(function()
+										selRemote:FireServer(actionTag)
+									end)
+									local waitPaid = os.clock()
+									while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitPaid < 3 do
+										RunService.Heartbeat:Wait()
+									end
 								end
 								clearClimbRamps()
 								if sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9 then
-									setTimer("Stick Bug", os.time() + 129600)
+									if not cfg.stickbug.tickets then
+										setTimer("Stick Bug", os.time() + 129600)
+									end
 									stickBugChallenge()
 								else
 									setTimer("Stick Bug", os.time() + 3600)
