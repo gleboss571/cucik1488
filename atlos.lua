@@ -6834,12 +6834,26 @@ local function getNavRampFolder()
 	return f
 end
 
+local function getFootY(rp, hum)
+	if not rp then return 0 end
+	local hip = hum and hum.HipHeight or 2
+	if hip <= 0.1 then hip = 2 end
+	return rp.Position.Y - (hip + rp.Size.Y * 0.5)
+end
+
 local function spawnInvisibleRamp(fromPos, toPos)
-	local startPt = Vector3.new(fromPos.X, fromPos.Y - 2.6, fromPos.Z)
-	local endPt = Vector3.new(toPos.X, toPos.Y - 2.0, toPos.Z)
+	local rp = getRootPart()
+	local hum = getHumanoid()
+	local footY = rp and getFootY(rp, hum) or (fromPos.Y - 3.0)
+
+	local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+	local dir = flat.Magnitude > 0.1 and flat.Unit or (rp and rp.CFrame.LookVector or Vector3.new(1, 0, 0))
+	-- Начинаем пандус на 4 стада ПОЗАДИ стоп и на уровне пола, чтобы не упираться в торец
+	local startPt = Vector3.new(fromPos.X - dir.X * 4, footY - 0.15, fromPos.Z - dir.Z * 4)
+	local endPt = Vector3.new(toPos.X, toPos.Y - 2.6, toPos.Z)
 	local diff = endPt - startPt
 	local len = diff.Magnitude
-	if len < 2 or len > 80 then
+	if len < 3 or len > 160 then
 		return nil
 	end
 
@@ -6851,7 +6865,7 @@ local function spawnInvisibleRamp(fromPos, toPos)
 	ramp.CanTouch = false
 	ramp.CastShadow = false
 	ramp.Transparency = 1
-	ramp.Size = Vector3.new(6, 0.8, len + 4)
+	ramp.Size = Vector3.new(10, 0.4, len + 2)
 	ramp.CFrame = CFrame.lookAt((startPt + endPt) * 0.5, endPt)
 	ramp.Parent = getNavRampFolder()
 
@@ -6863,7 +6877,7 @@ local function spawnInvisibleRamp(fromPos, toPos)
 		end
 	end
 
-	task.delay(4, function()
+	task.delay(4.5, function()
 		if ramp and ramp.Parent then
 			ramp:Destroy()
 		end
@@ -6883,43 +6897,40 @@ local function smartUnstuck(targetPos, attempt)
 	local flatDiff = Vector3.new(targetPos.X - cur.X, 0, targetPos.Z - cur.Z)
 	local dir = flatDiff.Magnitude > 0.1 and flatDiff.Unit or rp.CFrame.LookVector
 
-	-- Подъём вверх -> ставим невидимую наклонную лесенку-рампу
-	if targetPos.Y > cur.Y + 2.0 then
+	-- Любой подъём вверх -> плавный пологий пандус шагом БЕЗ прыжков
+	if targetPos.Y > cur.Y + 1.5 then
 		spawnInvisibleRamp(cur, targetPos)
-		disableJumpRequests()
 		hum:MoveTo(targetPos)
 		return
 	end
 
 	if attempt == 1 then
-		-- Попытка 1: перепрыгнуть порог/препятствие
-		disableJumpRequests()
-		hum:MoveTo(targetPos)
-	elseif attempt == 2 then
-		-- Попытка 2: Raycast влево/вправо и обход препятствия сбоку
+		-- Попытка 1: плавный обход препятствия в свободную сторону по Raycast (без прыжка на месте)
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { localPlayer.Character, getNavRampFolder() }
 
 		local leftDir = (CFrame.Angles(0, math.rad(55), 0) * dir).Unit
 		local rightDir = (CFrame.Angles(0, math.rad(-55), 0) * dir).Unit
-		local hitL = workspace:Raycast(cur, leftDir * 12, params)
-		local hitR = workspace:Raycast(cur, rightDir * 12, params)
-		local distL = hitL and hitL.Distance or 12
-		local distR = hitR and hitR.Distance or 12
+		local hitL = workspace:Raycast(cur, leftDir * 14, params)
+		local hitR = workspace:Raycast(cur, rightDir * 14, params)
+		local distL = hitL and hitL.Distance or 14
+		local distR = hitR and hitR.Distance or 14
 		local sideDir = distL >= distR and leftDir or rightDir
 
+		hum:MoveTo(cur + sideDir * 9)
+		task.wait(0.25)
+		hum:MoveTo(targetPos)
+	elseif attempt == 2 then
+		-- Попытка 2: один прыжок через бордюр/порог
 		disableJumpRequests()
-		hum:MoveTo(cur + sideDir * 10)
-		task.wait(0.28)
 		hum:MoveTo(targetPos)
 	else
-		-- Попытка 3+: невидимая рампа поверх препятствия
-		local overPos = cur + dir * math.min(18, math.max(8, flatDiff.Magnitude)) + Vector3.new(0, 6.5, 0)
+		-- Попытка 3+: плавный пологий пандус поверх препятствия (подъём шагом)
+		local overPos = cur + dir * math.min(20, math.max(12, flatDiff.Magnitude)) + Vector3.new(0, 5.5, 0)
 		spawnInvisibleRamp(cur, overPos)
-		disableJumpRequests()
 		hum:MoveTo(overPos)
-		task.wait(0.25)
+		task.wait(0.35)
 		hum:MoveTo(targetPos)
 	end
 end
@@ -7325,10 +7336,15 @@ do
 		table.clear(climbRamps)
 	end
 
-	local function makeClimbPart(fromPos, toPos)
-		local diff = toPos - fromPos
+	local function makeClimbPart(fromFloorPos, toFloorPos)
+		local flat = Vector3.new(toFloorPos.X - fromFloorPos.X, 0, toFloorPos.Z - fromFloorPos.Z)
+		local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
+		-- Смещаем старт на 4 стада назад за ноги, чтобы персонаж шёл шагом без ступеньки
+		local p1 = fromFloorPos - dir * 4 - Vector3.new(0, 0.2, 0)
+		local p2 = toFloorPos + dir * 2 - Vector3.new(0, 0.2, 0)
+		local diff = p2 - p1
 		local len = diff.Magnitude
-		if len < 1 then return nil end
+		if len < 2 then return nil end
 		local ramp = Instance.new("Part")
 		ramp.Name = "BossClimbRamp"
 		ramp.Anchored = true
@@ -7337,8 +7353,8 @@ do
 		ramp.CanTouch = false
 		ramp.CastShadow = false
 		ramp.Transparency = 1
-		ramp.Size = Vector3.new(8, 0.8, len + 4)
-		ramp.CFrame = CFrame.lookAt((fromPos + toPos) * 0.5, toPos)
+		ramp.Size = Vector3.new(12, 0.4, len)
+		ramp.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
 		ramp.Parent = getNavRampFolder()
 		table.insert(climbRamps, ramp)
 		return ramp
@@ -7348,7 +7364,7 @@ do
 		local t0 = os.clock()
 		local lastP = getRootPart() and getRootPart().Position or destPos
 		local stuck = 0
-		while os.clock() - t0 < (maxTime or 4) do
+		while os.clock() - t0 < (maxTime or 6) do
 			local rp = getRootPart()
 			local hum = getHumanoid()
 			if not rp or not hum or hum.Health <= 0 then
@@ -7356,15 +7372,16 @@ do
 			end
 			local cur = rp.Position
 			local flatD = Vector3.new(destPos.X - cur.X, 0, destPos.Z - cur.Z).Magnitude
-			if flatD < 4 and cur.Y >= destPos.Y - 2.5 then
+			if flatD < 5 and cur.Y >= destPos.Y - 3.0 then
 				return true
 			end
 			hum:MoveTo(destPos)
 			local dt = RunService.Heartbeat:Wait()
 			if not dt then break end
-			if (rp.Position - lastP).Magnitude < 0.12 then
+			-- Прыгаем только если реально упёрлись надолго (0.6с), иначе идём ровно шагом
+			if (rp.Position - lastP).Magnitude < 0.08 then
 				stuck += dt
-				if stuck >= 0.25 then
+				if stuck >= 0.6 then
 					stuck = 0
 					disableJumpRequests()
 				end
@@ -7374,7 +7391,7 @@ do
 			lastP = rp.Position
 		end
 		local rp = getRootPart()
-		return rp ~= nil and rp.Position.Y >= destPos.Y - 3
+		return rp ~= nil and rp.Position.Y >= destPos.Y - 3.5
 	end
 
 	climbToPlatform = function(platformPos, label, needFieldFirst)
@@ -7388,9 +7405,10 @@ do
 		end
 
 		local rp = getRootPart()
-		if not rp then return end
+		local hum = getHumanoid()
+		if not rp or not hum then return end
 
-		if rp.Position.Y >= platformPos.Y - 2.5 then
+		if rp.Position.Y >= platformPos.Y - 2.0 then
 			pcall(walkTo, Vector3.new(platformPos.X, rp.Position.Y, platformPos.Z), true, 6)
 			return
 		end
@@ -7398,21 +7416,28 @@ do
 		clearClimbRamps()
 
 		local cur = rp.Position
-		local topPt = Vector3.new(platformPos.X, platformPos.Y + 2.8, platformPos.Z)
-		local dy = topPt.Y - cur.Y
-		local flatVec = Vector3.new(topPt.X - cur.X, 0, topPt.Z - cur.Z)
+		local footY = getFootY(rp, hum)
+		local targetFloorY = platformPos.Y + 0.5
+		local topWalkPt = Vector3.new(platformPos.X, platformPos.Y + 3.2, platformPos.Z)
+		local dy = targetFloorY - footY
+		local flatVec = Vector3.new(platformPos.X - cur.X, 0, platformPos.Z - cur.Z)
 		local flatDist = flatVec.Magnitude
 
-		if dy > 1.5 then
-			local minHoriz = math.max(dy * 1.9, 18)
+		if dy > 1.0 then
+			-- Пологий угол подъёма шагом (<= 23°): на 1 стад вверх нужно минимум 2.4 стада длины
+			local minHoriz = math.max(dy * 2.4, 24)
 			if flatDist < minHoriz then
+				-- 2 пологих марша (в пределах открытого пространства над полем)
 				local dir = flatDist > 0.5 and flatVec.Unit or Vector3.new(1, 0, 0)
-				local midPt = Vector3.new(
-					cur.X - dir.X * (minHoriz * 0.55),
-					cur.Y + dy * 0.52,
-					cur.Z - dir.Z * (minHoriz * 0.55)
+				local side = Vector3.new(-dir.Z, 0, dir.X)
+				local stepH = minHoriz * 0.55
+				local midFloor = Vector3.new(
+					cur.X + side.X * stepH * 0.7 - dir.X * stepH * 0.4,
+					footY + dy * 0.52,
+					cur.Z + side.Z * stepH * 0.7 - dir.Z * stepH * 0.4
 				)
-				makeClimbPart(cur - Vector3.new(0, 2.8, 0), midPt - Vector3.new(0, 2.4, 0))
+				makeClimbPart(Vector3.new(cur.X, footY, cur.Z), midFloor)
+
 				local midPad = Instance.new("Part")
 				midPad.Name = "BossClimbPad"
 				midPad.Anchored = true
@@ -7421,20 +7446,28 @@ do
 				midPad.CanTouch = false
 				midPad.CastShadow = false
 				midPad.Transparency = 1
-				midPad.Size = Vector3.new(12, 1, 12)
-				midPad.Position = midPt - Vector3.new(0, 2.4, 0)
+				midPad.Size = Vector3.new(16, 0.5, 16)
+				midPad.Position = midFloor - Vector3.new(0, 0.25, 0)
 				midPad.Parent = getNavRampFolder()
 				table.insert(climbRamps, midPad)
-				makeClimbPart(midPt - Vector3.new(0, 2.4, 0), Vector3.new(platformPos.X, platformPos.Y + 0.3, platformPos.Z))
 
-				walkRampStep(midPt, 4)
-				walkRampStep(topPt, 4.5)
+				makeClimbPart(midFloor, Vector3.new(platformPos.X, targetFloorY, platformPos.Z))
+
+				walkRampStep(midFloor + Vector3.new(0, 3.0, 0), 6)
+				walkRampStep(topWalkPt, 7)
 			else
-				makeClimbPart(cur - Vector3.new(0, 2.8, 0), Vector3.new(platformPos.X, platformPos.Y + 0.3, platformPos.Z))
-				walkRampStep(topPt, 5.5)
+				-- Прямой плавный пологий подъём шагом прямо на платформу
+				makeClimbPart(Vector3.new(cur.X, footY, cur.Z), Vector3.new(platformPos.X, targetFloorY, platformPos.Z))
+				walkRampStep(topWalkPt, math.max(6, flatDist / math.max(hum.WalkSpeed, 16) + 3))
 			end
 		else
-			pcall(walkTo, topPt, true, 6)
+			pcall(walkTo, topWalkPt, true, 6)
+		end
+
+		-- Убираем подъёмный пандус, когда уже забрались на платформу, чтобы не сбежать обратно вниз
+		rp = getRootPart()
+		if rp and rp.Position.Y >= platformPos.Y - 2.0 then
+			clearClimbRamps()
 		end
 	end
 
@@ -56559,8 +56592,10 @@ do
 						if cfg.vars.movement == "Tween" then
 							goTo(stickBug.Platform.Position, "Stick Bug")
 						else
-							if distanceTo(stickBug.Platform.Position, true) > 65 then
-								pcall(goTo, stickBug.Platform.Position, "Stick Bug")
+							-- Подходим пешком к Strawberry Field (под горой Stick Bug), затем пологий подъём шагом
+							if distanceTo(stickBug.Platform.Position, true) > 130 then
+								setField("Strawberry Field")
+								pcall(goToField)
 							end
 							climbToPlatform(stickBug.Platform.Position, "Stick Bug", false)
 						end
@@ -58415,7 +58450,12 @@ do
 							end
 							goTo(vector2 + Vector3.new(0, 10, 0), "Crab Platform")
 						else
-							climbToPlatform(vector2, "Crab Platform", true)
+							-- НЕ заходим на поле краба снизу: подходим к точке перед полем и поднимаемся шагом на платформу над крабом
+							local approachPt = Vector3.new(-355, 72, 483)
+							if distanceTo(vector2, true) > 130 then
+								pcall(goTo, approachPt, "Crab Approach")
+							end
+							climbToPlatform(vector2, "Crab Platform", false)
 						end
 						local now, v131 = os.clock()
 
