@@ -1,7 +1,8 @@
 -- discord.gg/syncrypt
 
-if _G.loading then return end
+if _G.loading and _G.loadingAt and os.clock() - _G.loadingAt < 15 then return end
 _G.loading = true
+_G.loadingAt = os.clock()
 if not getthreadidentity or getthreadidentity()<8 then return(cloneref and cloneref(game:GetService("StarterGui")) or game:GetService("StarterGui")):SetCore("SendNotification",{Title="Warning",Text="Your executor is not supported.",Duration=10})end
 
 
@@ -24,7 +25,14 @@ local VirtualUser = getService("VirtualUser")
 local RunService = getService("RunService")
 local Lighting = getService("Lighting")
 
-while not localPlayer.PlayerGui:FindFirstChild("LoadingScreenGui") or localPlayer.PlayerGui.LoadingScreenGui.LoadingMessage.Visible do
+local _loadWaitStart = os.clock()
+while os.clock() - _loadWaitStart < 15 do
+	local pg = localPlayer:FindFirstChild("PlayerGui")
+	local lsg = pg and pg:FindFirstChild("LoadingScreenGui")
+	local msg = lsg and lsg:FindFirstChild("LoadingMessage")
+	if (not lsg or not msg or not msg.Visible) and pg and pg:FindFirstChild("ScreenGui") then
+		break
+	end
 	RunService.Heartbeat:Wait()
 end
 
@@ -57069,7 +57077,22 @@ do
 	end
 
 	local function isStickBugUIActive(sbChallengeInfo)
-		return sbChallengeInfo and sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9
+		if not sbChallengeInfo or not sbChallengeInfo.Visible then
+			return false
+		end
+		-- Новый BSS PopupStack: shown = UDim2.new(1, 0, 0, Y), hidden = UDim2.new(1, Size.X.Offset + 10, 0, Y)
+		-- Старый BSS: shown = UDim2.new(0, 0, 0, 0), hidden = UDim2.new(1, 0, 0, 0)
+		if sbChallengeInfo.Position.X.Scale < 0.9 then
+			return true
+		end
+		if sbChallengeInfo.Position.X.Offset <= 5 then
+			local tv = sbChallengeInfo:FindFirstChild("TargetValue")
+			local tm = sbChallengeInfo:FindFirstChild("TimeValue")
+			if (tv and tv.Text ~= "") or (tm and tm.Text ~= "" and tm.Text ~= "0:00") then
+				return true
+			end
+		end
+		return false
 	end
 
 	stickBugChallenge = function()
@@ -57144,22 +57167,22 @@ do
 							selRemote:FireServer("StartFreeStickBugEvent")
 						end)
 						local waitSb = os.clock()
-						while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitSb < 2 do
+						while not isStickBugUIActive(sbChallengeInfo) and not findActiveStickBugRoot() and os.clock() - waitSb < 2.5 do
 							RunService.Heartbeat:Wait()
 						end
 
-						if cfg.stickbug.tickets and (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) then
+						if cfg.stickbug.tickets and not isStickBugUIActive(sbChallengeInfo) and not findActiveStickBugRoot() then
 							pcall(function()
 								selRemote:FireServer("StartPaidStickBugEvent")
 							end)
 							local waitPaid = os.clock()
-							while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitPaid < 3 do
+							while not isStickBugUIActive(sbChallengeInfo) and not findActiveStickBugRoot() and os.clock() - waitPaid < 3.5 do
 								RunService.Heartbeat:Wait()
 							end
 						end
 
 						clearClimbRamps()
-						if sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9 then
+						if isStickBugUIActive(sbChallengeInfo) or findActiveStickBugRoot() then
 							if not cfg.stickbug.tickets then
 								setTimer("Stick Bug", os.time() + 129600)
 							end
@@ -57177,15 +57200,28 @@ do
 			local v123 = nil
 			local v124 = "d"
 
+			local label = findMatch(availableFields, targetValue.Text, true)
+			if label then
+				setField(label)
+				if getFieldAt(getRootPart().Position) ~= currentField then
+					pcall(goToField)
+				end
+			end
+
 			local waitModel = os.clock()
-			while not humanoidRootPart and os.clock() - waitModel < 6 do
+			while not humanoidRootPart and os.clock() - waitModel < 12 do
 				humanoidRootPart = findActiveStickBugRoot()
+				if not label then
+					label = findMatch(availableFields, targetValue.Text, true)
+				end
 				if not humanoidRootPart then
 					RunService.Heartbeat:Wait()
 				end
 			end
 
-			local label = findMatch(availableFields, targetValue.Text, true)
+			if not label then
+				label = findMatch(availableFields, targetValue.Text, true)
+			end
 			if not label and humanoidRootPart and humanoidRootPart.Parent then
 				local sbFld = getFieldAt(humanoidRootPart.Position)
 				if sbFld then
@@ -57261,7 +57297,7 @@ do
 					if match and match ~= label then
 						local now2 = os.clock()
 
-						while not localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now2 < 4 do
+						while not localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now2 < 1.2 do
 							RunService.Heartbeat:Wait()
 						end
 
@@ -57272,23 +57308,29 @@ do
 						end
 
 						if cfg.stickbug.loot then
+							v123 = true
 							if platform then
-								platform.Position = Vector3.new(0, 0, 0)
+								platform.CanCollide = false
+								platform.Position = Vector3.new(0, -500, 0)
 							end
 							clearClimbRamps()
 							local lootOptions = { loot = true, loot2 = true }
-							v123 = true
 							local now4 = os.clock()
+							-- Даём 0.6с упасть с платформы на поле, затем активно лутаем токены до 10с
+							task.wait(0.6)
 
-							while not (not pickTarget(lootOptions) or not (os.clock() - now4 < 10)) do
+							while os.clock() - now4 < 10 do
+								if not pickTarget(lootOptions) then
+									break
+								end
 								RunService.Heartbeat:Wait()
 							end
 
 							v123 = nil
 						end
 
-						if not (not (os.clock() - now2 < 6) or cfg.vars.movement ~= "Tween") then
-							task.wait(6 - (os.clock() - now2))
+						if not (not (os.clock() - now2 < 4) or cfg.vars.movement ~= "Tween") then
+							task.wait(4 - (os.clock() - now2))
 						end
 
 						label = match
@@ -57328,11 +57370,11 @@ do
 						end
 					end
 
-					if not v126 then
-						local platY = position.Y + 21
-						platform.Position = Vector3.new(position.X, platY, position.Z)
+					if not v123 and not v126 then
+						local sbY = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position.Y or position.Y
+						local platY = math.max(position.Y + 30, sbY + 24)
 
-						local baseCenter = v125 and humanoidRootPart.Position or position
+						local baseCenter = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position or position
 						local targetStand
 						if cfg.stickbug.circle then
 							if v124 == "d" then
@@ -57355,14 +57397,24 @@ do
 						end
 
 						local myRp = getRootPart()
-						local onPlatform = myRp and myRp.Position.Y >= platY - 3 and getFieldAt(myRp.Position) == currentField
+						local inFieldXZ = myRp and math.abs(myRp.Position.X - position.X) <= (vector.X * 0.65) and math.abs(myRp.Position.Z - position.Z) <= (vector.Z * 0.65)
+						local onPlatform = inFieldXZ and myRp.Position.Y >= platY - 4
 						if not onPlatform then
+							-- Убираем потолок-платформу на время подъёма, чтобы персонаж не упирался в неё снизу головой!
+							platform.CanCollide = false
+							platform.Position = Vector3.new(0, -500, 0)
 							climbToPlatform(targetStand, "Stickbug Platform", true)
-						elseif cfg.stickbug.circle or distanceTo(targetStand, true) > 26 then
-							if cfg.vars.movement == "Tween" then
-								goTo(targetStand + Vector3.new(0, 4, 0), "Stickbug Platform")
-							else
-								pcall(walkTo, targetStand, true, 6)
+							platform.Position = Vector3.new(position.X, platY, position.Z)
+							platform.CanCollide = true
+						else
+							platform.Position = Vector3.new(position.X, platY, position.Z)
+							platform.CanCollide = true
+							if cfg.stickbug.circle or distanceTo(targetStand, true) > 26 then
+								if cfg.vars.movement == "Tween" then
+									goTo(targetStand + Vector3.new(0, 4, 0), "Stickbug Platform")
+								else
+									pcall(walkTo, targetStand, true, 6)
+								end
 							end
 						end
 
@@ -57384,59 +57436,67 @@ do
 							})
 						end
 					else
-						platform.Position = Vector3.new(0, 0, 0)
+						platform.CanCollide = false
+						platform.Position = Vector3.new(0, -500, 0)
 						clearClimbRamps()
 
-						if getFieldAt(getRootPart().Position) ~= currentField then
-							local position2 = getRootPart().Position
-							local fieldCenter = position + Vector3.new(0, 3, 0)
-							local clampedX = math.clamp(position2.X, fieldCenter.X - vector.X / 2, fieldCenter.X + vector.X / 2)
-							local clampedZ = math.clamp(position2.Z, fieldCenter.Z - vector.Z / 2, fieldCenter.Z + vector.Z / 2)
-							goTo(Vector3.new(clampedX, fieldCenter.Y, clampedZ), label)
-						end
-
-						if not (not cfg.autofarm.autosprinkler or farmState.field == label) then
-							farmState:Handle()
-						end
-
-						local stickbugText = nil
-						local avoid = {}
-						local farmOptions = {}
-
-						for k in pairs(tracked.stickbugtext) do
-							local field = getFieldAt(k.Position)
-							if not (not field or field.Name ~= label) then
-								stickbugText = k
-								break
+						if v123 then
+							-- Режим сбора лута после улёта Стик Бага: бегаем по полю и собираем все токены без дёрганий
+							local rp = getRootPart()
+							if rp and getFieldAt(rp.Position) ~= currentField and distanceTo(position, true) > 45 then
+								pcall(goToField)
 							end
-						end
-
-						if not (label ~= "Mountain Top Field" or not tracked.mondo) then
-							local HumanoidRootPart = tracked.mondo:FindFirstChild("HumanoidRootPart")
-
-							if HumanoidRootPart then
-								avoid[HumanoidRootPart.Position] = 40
-							end
-						end
-
-						for k, avoidRadius in pairs(tracked.avoid) do
-							avoid[k] = avoidRadius
-						end
-
-						if stickbugText then
-							farmOptions.origin = stickbugText.Position
-							farmOptions.range = 20
-						end
-
-						if not v123 then
-							farmOptions.skipoverlap = true
+							farmStep({
+								loot = true,
+								loot2 = true,
+								ignoreflower = true,
+							})
 						else
-							farmOptions.loot = true
-							farmOptions.loot2 = true
-						end
+							if getFieldAt(getRootPart().Position) ~= currentField then
+								local position2 = getRootPart().Position
+								local fieldCenter = position + Vector3.new(0, 3, 0)
+								local clampedX = math.clamp(position2.X, fieldCenter.X - vector.X / 2, fieldCenter.X + vector.X / 2)
+								local clampedZ = math.clamp(position2.Z, fieldCenter.Z - vector.Z / 2, fieldCenter.Z + vector.Z / 2)
+								goTo(Vector3.new(clampedX, fieldCenter.Y, clampedZ), label)
+							end
 
-						farmOptions.avoid = avoid
-						farmStep(farmOptions)
+							if not (not cfg.autofarm.autosprinkler or farmState.field == label) then
+								farmState:Handle()
+							end
+
+							local stickbugText = nil
+							local avoid = {}
+							local farmOptions = {}
+
+							for k in pairs(tracked.stickbugtext) do
+								local field = getFieldAt(k.Position)
+								if not (not field or field.Name ~= label) then
+									stickbugText = k
+									break
+								end
+							end
+
+							if not (label ~= "Mountain Top Field" or not tracked.mondo) then
+								local HumanoidRootPart = tracked.mondo:FindFirstChild("HumanoidRootPart")
+
+								if HumanoidRootPart then
+									avoid[HumanoidRootPart.Position] = 40
+								end
+							end
+
+							for k, avoidRadius in pairs(tracked.avoid) do
+								avoid[k] = avoidRadius
+							end
+
+							if stickbugText then
+								farmOptions.origin = stickbugText.Position
+								farmOptions.range = 20
+							end
+
+							farmOptions.skipoverlap = true
+							farmOptions.avoid = avoid
+							farmStep(farmOptions)
+						end
 					end
 				end
 			end
@@ -65042,11 +65102,24 @@ do
 			end
 
 			_G.loading = nil
-			claimHive()
+			_G.loadingAt = nil
+			local function safeInit(sectionName, fn)
+				local okInit, errInit = pcall(fn)
+				if not okInit then
+					pcall(function()
+						logger.warn("[Init] " .. tostring(sectionName) .. " error: " .. tostring(errInit))
+					end)
+				end
+			end
+
+			safeInit("claimHive", claimHive)
+			if not state.bees then
+				state.bees = 35
+			end
 			if not cfg then
 				return
 			end
-			updateAvailableFields()
+			safeInit("updateAvailableFields", updateAvailableFields)
 			local patternFolder, faceFolder, Puffshrooms, followFolder, Badges
 
 			do
@@ -66261,7 +66334,7 @@ which bees and get all 3 targets if
 
 			local toys = controls.toys
 
-			do
+			safeInit("Toys", function()
 				local Toys = toys.AddFolder("Toys")
 				local Beesmas = state.beesmas and toys.AddFolder("Beesmas", true)
 				local beesmas = state.beesmas and toys.AddFolder("Gummy Beacon", true)
@@ -66587,7 +66660,7 @@ which bees and get all 3 targets if
 						connections:Cancel("stickers2")
 					end
 				end, "toys", "hiddenstickers")
-			end
+			end)
 
 			local Progression = toys.AddFolder("Progression")
 			Progression.AddLabel("Default route is blue.")
@@ -66997,7 +67070,7 @@ which bees and get all 3 targets if
 				})
 			end
 
-			do
+			safeInit("RBC", function()
 				local rbcFolder = controls.rbc.AddFolder("Robo Bear Challenge")
 				local rbcQuestFolder = controls.rbc.AddFolder("Quest Settings", true)
 				local rbcUpgradeFolder = controls.rbc.AddFolder("Upgrade Settings", true)
@@ -67198,9 +67271,9 @@ more accurate dodging]],
 				rbcAmuletFolder.AddSwitch("Auto Keep Old", nil, "amulet", "rbc2")
 				rbcAmuletFolder.AddAmuletModal("Cog Amulet", "rbc")
 				rbcAmuletFolder.Toggle(true, true)
-			end
+			end)
 
-			do
+			safeInit("Webhook", function()
 				local webhook = controls.webhook
 				local Webhook = webhook.AddFolder("Webhook")
 				local webhookFolder = webhook.AddFolder("Webhook Settings", true)
@@ -67444,9 +67517,9 @@ more accurate dodging]],
 				end, 86)
 
 				dashboardFolder.Toggle(true, true)
-			end
+			end)
 
-			do
+			safeInit("Config", function()
 				local config = controls.config
 				local Movement = config.AddFolder("Movement")
 				local Settings = config.AddFolder("Settings", true)
@@ -67613,7 +67686,11 @@ more accurate dodging]],
 
 				configDropdown.SetValue(config2)
 
-				for _, configPath in ipairs(listfiles("atlas")) do
+				if isfolder and makefolder and not isfolder("atlas") then
+					pcall(makefolder, "atlas")
+				end
+				local okList, configFiles = pcall(listfiles, "atlas")
+				for _, configPath in ipairs(okList and type(configFiles) == "table" and configFiles or {}) do
 					local normalizedPath = string.gsub(configPath, "\\", "/")
 
 					if not (normalizedPath == "atlas/default.json" or normalizedPath == "atlas/default.json" or not string.find(normalizedPath, ".json")) then
@@ -67771,9 +67848,9 @@ more accurate dodging]],
 				end, nil, nil, { Clear = true, Size = 200 })
 
 				Settings.Toggle(true, true)
-			end
+			end)
 
-			do
+			safeInit("Debug", function()
 				local debug_ = controls.debug
 				local Debug = debug_.AddFolder("Debug")
 				local antiLagFolder = debug_.AddFolder("Anti Lag", true)
@@ -68742,7 +68819,7 @@ Are you sure you want to enable it?]])
 				end, "detected", "rares", { Multiple = true })
 
 				detectedFolder.Toggle(true, true)
-			end
+			end)
 
 			return
 		end
