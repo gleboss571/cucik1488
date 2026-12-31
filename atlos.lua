@@ -59045,12 +59045,8 @@ do
 							end
 							goTo(vector2 + Vector3.new(0, 10, 0), "Crab Platform")
 						else
-							-- НЕ заходим на поле краба снизу: подходим к точке перед полем и поднимаемся шагом на платформу над крабом
-							local approachPt = Vector3.new(-355, 72, 483)
-							if distanceTo(vector2, true) > 130 then
-								pcall(goTo, approachPt, "Crab Approach")
-							end
-							climbToPlatform(vector2, "Crab Platform", false)
+							-- В Walk Mode залетаем на платформу над крабом через tweenTo, чтобы не застревать и не падать к крабу
+							pcall(tweenTo, vector2 + Vector3.new(0, 6, 0), true)
 						end
 						local now, v131 = os.clock()
 
@@ -59086,7 +59082,7 @@ do
 								local y = vector2.Y
 
 								if math.abs(getRootPart().Position.Y - y) > 10 then
-									climbToPlatform(vector2, "Crab Platform", false)
+									pcall(tweenTo, vector2 + Vector3.new(0, 6, 0), true)
 								end
 
 								local coconutCrab = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Coconut Crab"]
