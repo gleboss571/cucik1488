@@ -54666,7 +54666,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					end
 				end
 
-				if not donateItem then
+				if not donateItem or not shrineamount or shrineamount <= 0 then
 					return
 				end
 
@@ -60697,7 +60697,13 @@ do
 
 							if not (not forcedItem or not currentText or not targetText) then
 								local v138 = tonumber(currentText)
-								local forcedAmount = tonumber(targetText) - v138
+								local targetNum = tonumber(targetText)
+								local forcedAmount = (v138 and targetNum) and (targetNum - v138) or 0
+
+								-- Не донатим повторно, если по квесту уже задоначено нужное количество!
+								if forcedAmount <= 0 then
+									continue
+								end
 
 								if forcedItem == "Strawberries" then
 									forcedItem = "Strawberry"
