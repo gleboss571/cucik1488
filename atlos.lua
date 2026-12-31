@@ -57113,6 +57113,7 @@ end
 
 local sbHoverPos, sbHoverOri = nil, nil
 local function stopStickBugHover()
+	local hadHover = sbHoverPos ~= nil or sbHoverOri ~= nil
 	if sbHoverPos then
 		pcall(function() sbHoverPos:Destroy() end)
 		sbHoverPos = nil
@@ -57124,16 +57125,19 @@ local function stopStickBugHover()
 	local rp = getRootPart()
 	if rp then
 		for _, child in ipairs(rp:GetChildren()) do
-			if child.Name == "__SBHoverPos" or child.Name == "__SBHoverOri" or child.ClassName == "AlignPosition" or child.ClassName == "AlignOrientation" then
+			if child.Name == "__SBHoverPos" or child.Name == "__SBHoverOri" then
+				hadHover = true
 				pcall(function() child:Destroy() end)
 			end
 		end
 	end
-	local hum = getHumanoid()
-	if hum and hum.Health > 0 then
-		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+	if hadHover then
+		local hum = getHumanoid()
+		if hum and hum.Health > 0 then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+		end
+		stopMovement()
 	end
-	stopMovement()
 end
 
 local function updateStickBugHover(targetPos)
@@ -57185,8 +57189,8 @@ local function lootStickBugField(fieldObj, maxSec)
 	local halfZ = fieldObj.Size.Z * 0.5 + 18
 	local lootLimit = maxSec or 10
 
-	-- Даём упасть с платформы и заспавниться токенам
-	task.wait(0.8)
+	-- Моментально спускаемся и сразу начинаем сбор токенов
+	task.wait(0.15)
 
 	local rp = getRootPart()
 	if rp and (math.abs(rp.Position.X - fPos.X) > halfX or math.abs(rp.Position.Z - fPos.Z) > halfZ) then
@@ -57557,7 +57561,7 @@ do
 			clearClimbRamps()
 
 			-- Держимся плавно и высоко над полем (один постоянный AlignPosition — без рывков, лагов и улёта в небо)
-			local hoverY = position.Y + 46
+			local hoverY = position.Y + 42
 			updateStickBugHover(Vector3.new(position.X, hoverY, position.Z))
 
 			threads:Cancel("stickbugfield")
@@ -57592,15 +57596,10 @@ do
 
 					if match and match ~= label then
 						local oldFieldObj = currentField
-						local now2 = os.clock()
-
-						while not localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now2 < 1.2 do
-							RunService.Heartbeat:Wait()
-						end
-
+						-- Мгновенно отключаем ховер, как только Стик Баг улетел на другое поле!
+						stopStickBugHover()
 						local now3 = os.clock()
-
-						while not (not localPlayer.Character:FindFirstChild("Splinter Trap") or not (os.clock() - now3 < 30)) do
+						while localPlayer.Character and localPlayer.Character:FindFirstChild("Splinter Trap") and os.clock() - now3 < 30 do
 							RunService.Heartbeat:Wait()
 						end
 
@@ -57624,7 +57623,7 @@ do
 			end)
 
 			while label do
-				if not RunService.Heartbeat:Wait() then
+				if not task.wait(0.05) then
 					break
 				end
 
@@ -57649,9 +57648,8 @@ do
 					setField(label)
 					local v125 = humanoidRootPart.Position.Y < 300 and getFieldAt(humanoidRootPart.Position) == currentField
 					local v126 = true
-
 					for k in pairs(tracked.stickbug) do
-						if k and k.Parent then
+						if k and k.Parent and string.find(k.Name, "Stick Bug", 1, true) then
 							local hrpMob = k:FindFirstChild("HumanoidRootPart")
 							if hrpMob and getFieldAt(hrpMob.Position) == currentField then
 								v126 = nil
@@ -57661,8 +57659,8 @@ do
 					end
 
 					if not v123 and not v126 then
-						-- Высота уверенно выше Стик Бага, без улёта в небо при его прыжках (46 стадов над полем)
-						local safeY = position.Y + 46
+						-- Высота уверенно выше Стик Бага, без улёта в небо при его прыжках (42 стада над полем)
+						local safeY = position.Y + 42
 						local baseCenter = (v125 and humanoidRootPart and humanoidRootPart.Parent) and humanoidRootPart.Position or position
 						local targetStand
 						if cfg.stickbug.circle then
