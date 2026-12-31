@@ -167,6 +167,7 @@ local cfg = {
 		farmleaves = false,
 		farmmarks = false,
 		farmmeteorshowers = false,
+		farmhoneystorms = true,
 		farmprecise = true,
 		farmprecisemark = true,
 		trackprecise = false,
@@ -207,6 +208,7 @@ local cfg = {
 		craft = false,
 		toys = false,
 		blooms = false,
+		puffshrooms = false,
 		tools = false,
 		oldtool = false,
 		planters = false,
@@ -392,6 +394,7 @@ local cfg = {
 		fires = false,
 		refresh = false,
 		blooms = false,
+		puffshrooms = false,
 		center = false,
 		shiftlock = false,
 		sldirection = "South",
@@ -6812,6 +6815,115 @@ local function findPath(from, to, useCannon, nodes, links)
 	return pathPoints
 end
 
+local navRampFolder = nil
+local navRamps = {}
+
+local function getNavRampFolder()
+	if navRampFolder and navRampFolder.Parent then
+		return navRampFolder
+	end
+	local existing = workspace:FindFirstChild("__AtlasNavRamps")
+	if existing and existing:IsA("Folder") then
+		navRampFolder = existing
+		return navRampFolder
+	end
+	local f = Instance.new("Folder")
+	f.Name = "__AtlasNavRamps"
+	f.Parent = workspace
+	navRampFolder = f
+	return f
+end
+
+local function spawnInvisibleRamp(fromPos, toPos)
+	local startPt = Vector3.new(fromPos.X, fromPos.Y - 2.6, fromPos.Z)
+	local endPt = Vector3.new(toPos.X, toPos.Y - 2.0, toPos.Z)
+	local diff = endPt - startPt
+	local len = diff.Magnitude
+	if len < 2 or len > 80 then
+		return nil
+	end
+
+	local ramp = Instance.new("Part")
+	ramp.Name = "NavRamp"
+	ramp.Anchored = true
+	ramp.CanCollide = true
+	ramp.CanQuery = false
+	ramp.CanTouch = false
+	ramp.CastShadow = false
+	ramp.Transparency = 1
+	ramp.Size = Vector3.new(6, 0.8, len + 4)
+	ramp.CFrame = CFrame.lookAt((startPt + endPt) * 0.5, endPt)
+	ramp.Parent = getNavRampFolder()
+
+	table.insert(navRamps, ramp)
+	while #navRamps > 4 do
+		local old = table.remove(navRamps, 1)
+		if old and old.Parent then
+			old:Destroy()
+		end
+	end
+
+	task.delay(4, function()
+		if ramp and ramp.Parent then
+			ramp:Destroy()
+		end
+	end)
+
+	return ramp
+end
+
+local function smartUnstuck(targetPos, attempt)
+	local rp = getRootPart()
+	local hum = getHumanoid()
+	if not rp or not hum or hum.Health <= 0 then
+		return
+	end
+
+	local cur = rp.Position
+	local flatDiff = Vector3.new(targetPos.X - cur.X, 0, targetPos.Z - cur.Z)
+	local dir = flatDiff.Magnitude > 0.1 and flatDiff.Unit or rp.CFrame.LookVector
+
+	-- Подъём вверх -> ставим невидимую наклонную лесенку-рампу
+	if targetPos.Y > cur.Y + 2.0 then
+		spawnInvisibleRamp(cur, targetPos)
+		disableJumpRequests()
+		hum:MoveTo(targetPos)
+		return
+	end
+
+	if attempt == 1 then
+		-- Попытка 1: перепрыгнуть порог/препятствие
+		disableJumpRequests()
+		hum:MoveTo(targetPos)
+	elseif attempt == 2 then
+		-- Попытка 2: Raycast влево/вправо и обход препятствия сбоку
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { localPlayer.Character, getNavRampFolder() }
+
+		local leftDir = (CFrame.Angles(0, math.rad(55), 0) * dir).Unit
+		local rightDir = (CFrame.Angles(0, math.rad(-55), 0) * dir).Unit
+		local hitL = workspace:Raycast(cur, leftDir * 12, params)
+		local hitR = workspace:Raycast(cur, rightDir * 12, params)
+		local distL = hitL and hitL.Distance or 12
+		local distR = hitR and hitR.Distance or 12
+		local sideDir = distL >= distR and leftDir or rightDir
+
+		disableJumpRequests()
+		hum:MoveTo(cur + sideDir * 10)
+		task.wait(0.28)
+		hum:MoveTo(targetPos)
+	else
+		-- Попытка 3+: невидимая рампа поверх препятствия
+		local overPos = cur + dir * math.min(18, math.max(8, flatDiff.Magnitude)) + Vector3.new(0, 6.5, 0)
+		spawnInvisibleRamp(cur, overPos)
+		disableJumpRequests()
+		hum:MoveTo(overPos)
+		task.wait(0.25)
+		hum:MoveTo(targetPos)
+	end
+end
+
 local function walkTo(target, timeout, range)
 	if getHumanoid().Health == 0 then
 		error("return", 0)
@@ -6835,13 +6947,34 @@ local function walkTo(target, timeout, range)
 		timeout = 2 + distanceTo(target, true) / getHumanoid().WalkSpeed
 	end
 
+	local lastCheckPos = getRootPart() and getRootPart().Position or target
+	local stuckAccum = 0
+	local unstuckAttempt = 0
+
 	while not finished do
 		if not (not (os.clock() - now < (timeout or 5)) or not (getHumanoid().Health > 0)) then
+			local dt = RunService.Heartbeat:Wait()
+			if not dt then break end
+
+			local rp = getRootPart()
+			if rp then
+				if (rp.Position - lastCheckPos).Magnitude < 0.15 then
+					stuckAccum += dt
+					if stuckAccum >= 0.35 then
+						stuckAccum = 0
+						unstuckAttempt += 1
+						smartUnstuck(target, unstuckAttempt)
+					end
+				else
+					stuckAccum = 0
+					unstuckAttempt = 0
+				end
+				lastCheckPos = rp.Position
+			end
+
 			if range == 0 then
-				RunService.Heartbeat:Wait()
 				continue
 			elseif (range or 5) < distanceTo(target, true) then
-				RunService.Heartbeat:Wait()
 				continue
 			end
 		end
@@ -6934,7 +7067,7 @@ local function setJumpPaths(enable)
 end
 
 local tweenTo
-local goTo, goToField, buffs, pickBoostedField, tokenFilter, memoryMatch, handleAmuletPopup, autoStarAmulet, autoMoonAmulet, skipDialog
+local goTo, goToField, clearClimbRamps, climbToPlatform, buffs, pickBoostedField, tokenFilter, memoryMatch, handleAmuletPopup, autoStarAmulet, autoMoonAmulet, skipDialog
 local closePopups, claimHive, autoGiftedBasic, autoMutations, autoRoyalJelly, reportStatus, useToyTimed, farmState, nextMoveTime, tokenPriority
 local patterns, pickTarget, collectObject, collectTarget, farmStep, walkPattern, farmFor, setFacing, equipAccessory, equipCollector
 local getAggroMobs, findPlanter, planterRewards, useItems, doAntChallenge, windShrine, useBlender, useDispensers, bagPercent, shouldConvert
@@ -7088,20 +7221,33 @@ do
 				end
 			end
 
+			-- Если точка маршрута ощутимо выше -> сразу ставим невидимую рампу-лесенку
+			if waypoint.Position.Y > position2.Y + 2.8 and distanceTo(waypoint.Position, true) <= 45 then
+				spawnInvisibleRamp(position2, waypoint.Position)
+			end
+
 			getHumanoid():MoveTo(waypoint.Position)
+			local unstuckTries = 0
 
 			while distanceTo(waypoint.Position, true) > 4 do
-				if not RunService.Heartbeat:Wait() then
+				local dt = RunService.Heartbeat:Wait()
+				if not dt or getHumanoid().Health <= 0 then
 					break
 				end
 
-				if not (distanceTo(position2) < 0.1) then
+				if not (distanceTo(position2) < 0.12) then
 					stuckTime = 0
 				else
-					stuckTime += RunService.Heartbeat:Wait()
-					if stuckTime > 0.1 then
-						stopMovement()
-						return
+					stuckTime += dt
+					if stuckTime > 0.25 then
+						stuckTime = 0
+						unstuckTries += 1
+						if unstuckTries <= 4 then
+							smartUnstuck(waypoint.Position, unstuckTries)
+						else
+							stopMovement()
+							return
+						end
 					end
 				end
 
@@ -7165,6 +7311,130 @@ do
 			else
 				state.stopface = nil
 			end
+		end
+	end
+
+	local climbRamps = {}
+
+	clearClimbRamps = function()
+		for _, part in ipairs(climbRamps) do
+			if part and part.Parent then
+				part:Destroy()
+			end
+		end
+		table.clear(climbRamps)
+	end
+
+	local function makeClimbPart(fromPos, toPos)
+		local diff = toPos - fromPos
+		local len = diff.Magnitude
+		if len < 1 then return nil end
+		local ramp = Instance.new("Part")
+		ramp.Name = "BossClimbRamp"
+		ramp.Anchored = true
+		ramp.CanCollide = true
+		ramp.CanQuery = false
+		ramp.CanTouch = false
+		ramp.CastShadow = false
+		ramp.Transparency = 1
+		ramp.Size = Vector3.new(8, 0.8, len + 4)
+		ramp.CFrame = CFrame.lookAt((fromPos + toPos) * 0.5, toPos)
+		ramp.Parent = getNavRampFolder()
+		table.insert(climbRamps, ramp)
+		return ramp
+	end
+
+	local function walkRampStep(destPos, maxTime)
+		local t0 = os.clock()
+		local lastP = getRootPart() and getRootPart().Position or destPos
+		local stuck = 0
+		while os.clock() - t0 < (maxTime or 4) do
+			local rp = getRootPart()
+			local hum = getHumanoid()
+			if not rp or not hum or hum.Health <= 0 then
+				return false
+			end
+			local cur = rp.Position
+			local flatD = Vector3.new(destPos.X - cur.X, 0, destPos.Z - cur.Z).Magnitude
+			if flatD < 4 and cur.Y >= destPos.Y - 2.5 then
+				return true
+			end
+			hum:MoveTo(destPos)
+			local dt = RunService.Heartbeat:Wait()
+			if not dt then break end
+			if (rp.Position - lastP).Magnitude < 0.12 then
+				stuck += dt
+				if stuck >= 0.25 then
+					stuck = 0
+					disableJumpRequests()
+				end
+			else
+				stuck = 0
+			end
+			lastP = rp.Position
+		end
+		local rp = getRootPart()
+		return rp ~= nil and rp.Position.Y >= destPos.Y - 3
+	end
+
+	climbToPlatform = function(platformPos, label, needFieldFirst)
+		if cfg.vars.movement == "Tween" then
+			goTo(platformPos + Vector3.new(0, 6, 0), label)
+			return
+		end
+
+		if needFieldFirst and currentField and getFieldAt(getRootPart().Position) ~= currentField then
+			pcall(goToField)
+		end
+
+		local rp = getRootPart()
+		if not rp then return end
+
+		if rp.Position.Y >= platformPos.Y - 2.5 then
+			pcall(walkTo, Vector3.new(platformPos.X, rp.Position.Y, platformPos.Z), true, 6)
+			return
+		end
+
+		clearClimbRamps()
+
+		local cur = rp.Position
+		local topPt = Vector3.new(platformPos.X, platformPos.Y + 2.8, platformPos.Z)
+		local dy = topPt.Y - cur.Y
+		local flatVec = Vector3.new(topPt.X - cur.X, 0, topPt.Z - cur.Z)
+		local flatDist = flatVec.Magnitude
+
+		if dy > 1.5 then
+			local minHoriz = math.max(dy * 1.9, 18)
+			if flatDist < minHoriz then
+				local dir = flatDist > 0.5 and flatVec.Unit or Vector3.new(1, 0, 0)
+				local midPt = Vector3.new(
+					cur.X - dir.X * (minHoriz * 0.55),
+					cur.Y + dy * 0.52,
+					cur.Z - dir.Z * (minHoriz * 0.55)
+				)
+				makeClimbPart(cur - Vector3.new(0, 2.8, 0), midPt - Vector3.new(0, 2.4, 0))
+				local midPad = Instance.new("Part")
+				midPad.Name = "BossClimbPad"
+				midPad.Anchored = true
+				midPad.CanCollide = true
+				midPad.CanQuery = false
+				midPad.CanTouch = false
+				midPad.CastShadow = false
+				midPad.Transparency = 1
+				midPad.Size = Vector3.new(12, 1, 12)
+				midPad.Position = midPt - Vector3.new(0, 2.4, 0)
+				midPad.Parent = getNavRampFolder()
+				table.insert(climbRamps, midPad)
+				makeClimbPart(midPt - Vector3.new(0, 2.4, 0), Vector3.new(platformPos.X, platformPos.Y + 0.3, platformPos.Z))
+
+				walkRampStep(midPt, 4)
+				walkRampStep(topPt, 4.5)
+			else
+				makeClimbPart(cur - Vector3.new(0, 2.8, 0), Vector3.new(platformPos.X, platformPos.Y + 0.3, platformPos.Z))
+				walkRampStep(topPt, 5.5)
+			end
+		else
+			pcall(walkTo, topPt, true, 6)
 		end
 	end
 
@@ -51711,7 +51981,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 		setFacing = function(enabled)
 			if not enabled or threads:Get("face") then
-				if not enabled and not cfg.face.balloons and not cfg.face.gballoons and not cfg.face.bubbles and not cfg.face.gbubbles and not cfg.face.blooms and not cfg.face.center and not cfg.face.fires then
+				if not enabled and not cfg.face.balloons and not cfg.face.gballoons and not cfg.face.bubbles and not cfg.face.gbubbles and not cfg.face.blooms and not cfg.face.puffshrooms and not cfg.face.center and not cfg.face.fires then
 					threads:Cancel("face")
 					state.stopdig = nil
 
@@ -51804,6 +52074,26 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 											if not faceTarget or faceTarget.d < distance then
 												faceTarget = { d = distance, v = Stem }
+											end
+										end
+									end
+								end
+
+								if cfg.face.puffshrooms then
+									local curPuff = state.currentPuffshroom
+									local curStem = curPuff and curPuff.Parent and curPuff:FindFirstChild("Puffball Stem")
+									if curStem and getFieldAt(curStem.Position) == field and distanceTo(curStem.Position, true) > 3 then
+										faceTarget = { d = distanceTo(curStem.Position, true), v = curStem }
+									else
+										local bestPuffDist = math.huge
+										for k in pairs(tracked.puffshrooms) do
+											local pStem = k and k.Parent and k:FindFirstChild("Puffball Stem")
+											if pStem and getFieldAt(pStem.Position) == field then
+												local dist = distanceTo(pStem.Position, true)
+												if dist > 3 and dist < bestPuffDist then
+													bestPuffDist = dist
+													faceTarget = { d = dist, v = pStem }
+												end
 											end
 										end
 									end
@@ -56106,11 +56396,12 @@ farmPuffshroom = function(v119)
 			end
 
 			local farmOptions = { loot = true, origin = position2, range = 25 }
+			state.currentPuffshroom = puffshroom
 			local now = os.clock()
 			local exitTo = nil
 
 			while true do
-				if not puffshroom.Parent or not (os.clock() - now < 300) then
+				if not puffshroom.Parent or not (os.clock() - now < 300) or (cfg.autofarm.farmhoneystorms and state.honeystormUntil and os.clock() < state.honeystormUntil) then
 					exitTo = 1
 					break
 				else
@@ -56152,6 +56443,7 @@ farmPuffshroom = function(v119)
 					break
 				end
 			end
+			state.currentPuffshroom = nil
 
 			if exitTo ~= 1 then
 				farmPuffshroom(v119)
@@ -56249,8 +56541,8 @@ do
 					if not cfg.stickbug.maintain or not buffs.NymphBlessing or buffs.NymphBlessing.Text.Text ~= "x250" or buffs.NymphBlessing.Percent.Size.Y.Scale < 0.1 then
 						if not cfg.stickbug.tickets and not getTimer("Stick Bug") then
 							local freeEntryTime = gameApi:Cache({ "SystemTimes", "StickBugFreeEntry" })
-							if not (not freeEntryTime or not (workspace:GetServerTimeNow() - freeEntryTime < 129600)) then
-								setTimer("Stick Bug", os.time() + (129600 - (workspace:GetServerTimeNow() - freeEntryTime)))
+							if not (not freeEntryTime or not (workspace:GetServerTimeNow() - freeEntryTime < 79200)) then
+								setTimer("Stick Bug", os.time() + (79200 - (workspace:GetServerTimeNow() - freeEntryTime)))
 								return
 							end
 						end
@@ -56264,7 +56556,14 @@ do
 						reportStatus(3)
 						logger.log("Doing Stick Bug Challenge")
 						local stickBug = workspace.NPCs["Stick Bug"]
-						goTo(stickBug.Platform.Position, "Stick Bug")
+						if cfg.vars.movement == "Tween" then
+							goTo(stickBug.Platform.Position, "Stick Bug")
+						else
+							if distanceTo(stickBug.Platform.Position, true) > 65 then
+								pcall(goTo, stickBug.Platform.Position, "Stick Bug")
+							end
+							climbToPlatform(stickBug.Platform.Position, "Stick Bug", false)
+						end
 						local npc = localPlayer.PlayerGui.ScreenGui.NPC
 						input:open(npc, "Stick Bug", "NPCs", stickBug)
 						local optionFrame = npc.OptionFrame
@@ -56279,8 +56578,9 @@ do
 						end
 
 						if not string.find(npc.TextBox.Text, "Hey there") then
-							controls["Auto Stick Bug"].Set(false)
+							setTimer("Stick Bug", os.time() + 3600)
 							skipDialog(npc, true)
+							clearClimbRamps()
 						else
 							local questionBox = localPlayer.PlayerGui.ScreenGui.QuestionBox
 							local now, v122 = os.clock()
@@ -56371,8 +56671,12 @@ do
 
 							if exitTo ~= 1 then
 								logger.warn(text, color)
+								setTimer("Stick Bug", os.time() + 3600)
+								clearClimbRamps()
 								return
 							end
+
+							clearClimbRamps()
 
 							if not v122 then
 								local now2 = os.clock()
@@ -56382,7 +56686,10 @@ do
 								end
 
 								if not (not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9)) then
+									setTimer("Stick Bug", os.time() + 79200)
 									stickBugChallenge()
+								else
+									setTimer("Stick Bug", os.time() + 3600)
 								end
 							end
 						end
@@ -56460,6 +56767,10 @@ do
 								end
 
 								if cfg.stickbug.loot then
+									if platform then
+										platform.Position = Vector3.new(0, 0, 0)
+									end
+									clearClimbRamps()
 									local lootOptions = { loot = true, loot2 = true }
 									v123 = true
 									local now4 = os.clock()
@@ -56532,20 +56843,20 @@ do
 
 							if ok3 then
 								platform.Position = humanoidRootPart.Position + Vector3.new(0, 20, 25)
-								goTo(platform.Position + Vector3.new(0, 10, 0), "Stickbug Platform")
+								climbToPlatform(platform.Position, "Stickbug Platform", true)
 							elseif not v125 and not cfg.stickbug.circle then
 								ok2 = distanceTo(position + Vector3.new(0, 20, 25)) > 30
 
 								if ok2 then
 									platform.Position = position + Vector3.new(0, 20, 25)
-									goTo(platform.Position + Vector3.new(0, 10, 0), "Sticknymph Platform")
+									climbToPlatform(platform.Position, "Sticknymph Platform", true)
 								else
 									y = position.Y
 									ok2 = not not (math.abs(getRootPart().Position.Y - y - 20) > 10)
 
 									if ok2 then
 										platform.Position = position + Vector3.new(0, 20, 25)
-										goTo(platform.Position + Vector3.new(0, 10, 0), "Sticknymph Platform")
+										climbToPlatform(platform.Position, "Sticknymph Platform", true)
 									elseif not v125 or not cfg.stickbug.circle then
 										if not v125 and cfg.stickbug.circle then
 											position2 = nil
@@ -56567,7 +56878,7 @@ do
 											end
 
 											platform.Position = position2
-											goTo(platform.Position, "Sticknymph Platform", true)
+											climbToPlatform(platform.Position, "Sticknymph Platform", true)
 										end
 									else
 										position3 = nil
@@ -56589,7 +56900,7 @@ do
 										end
 
 										platform.Position = position3
-										goTo(platform.Position, "Stickbug Platform", true)
+										climbToPlatform(platform.Position, "Stickbug Platform", true)
 									end
 								end
 							elseif not v125 or not cfg.stickbug.circle then
@@ -56613,7 +56924,7 @@ do
 									end
 
 									platform.Position = position2
-									goTo(platform.Position, "Sticknymph Platform", true)
+									climbToPlatform(platform.Position, "Sticknymph Platform", true)
 								end
 							else
 								position3 = nil
@@ -56635,21 +56946,21 @@ do
 								end
 
 								platform.Position = position3
-								goTo(platform.Position, "Stickbug Platform", true)
+								climbToPlatform(platform.Position, "Stickbug Platform", true)
 							end
 						elseif not v125 and not cfg.stickbug.circle then
 							ok2 = distanceTo(position + Vector3.new(0, 20, 25)) > 30
 
 							if ok2 then
 								platform.Position = position + Vector3.new(0, 20, 25)
-								goTo(platform.Position + Vector3.new(0, 10, 0), "Sticknymph Platform")
+								climbToPlatform(platform.Position, "Sticknymph Platform", true)
 							else
 								y = position.Y
 								ok2 = not not (math.abs(getRootPart().Position.Y - y - 20) > 10)
 
 								if ok2 then
 									platform.Position = position + Vector3.new(0, 20, 25)
-									goTo(platform.Position + Vector3.new(0, 10, 0), "Sticknymph Platform")
+									climbToPlatform(platform.Position, "Sticknymph Platform", true)
 								elseif not v125 or not cfg.stickbug.circle then
 									if not v125 and cfg.stickbug.circle then
 										position2 = nil
@@ -56671,7 +56982,7 @@ do
 										end
 
 										platform.Position = position2
-										goTo(platform.Position, "Sticknymph Platform", true)
+										climbToPlatform(platform.Position, "Sticknymph Platform", true)
 									end
 								else
 									position3 = nil
@@ -56693,7 +57004,7 @@ do
 									end
 
 									platform.Position = position3
-									goTo(platform.Position, "Stickbug Platform", true)
+									climbToPlatform(platform.Position, "Stickbug Platform", true)
 								end
 							end
 						elseif not v125 or not cfg.stickbug.circle then
@@ -56717,7 +57028,7 @@ do
 								end
 
 								platform.Position = position2
-								goTo(platform.Position, "Sticknymph Platform", true)
+								climbToPlatform(platform.Position, "Sticknymph Platform", true)
 							end
 						else
 							position3 = nil
@@ -56739,7 +57050,7 @@ do
 							end
 
 							platform.Position = position3
-							goTo(platform.Position, "Stickbug Platform", true)
+							climbToPlatform(platform.Position, "Stickbug Platform", true)
 						end
 
 						local stickBug = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Stick Bug"]
@@ -56761,6 +57072,7 @@ do
 						end
 					else
 						platform.Position = Vector3.new(0, 0, 0)
+						clearClimbRamps()
 
 						if getFieldAt(getRootPart().Position) ~= currentField then
 							local position2 = getRootPart().Position
@@ -56817,6 +57129,10 @@ do
 			end
 
 			threads:Cancel("stickbugfield")
+			if platform then
+				platform.Position = Vector3.new(0, 0, 0)
+			end
+			clearClimbRamps()
 		end
 	end
 
@@ -57615,7 +57931,7 @@ do
 			local combat = cfg.combat
 			local bees = state.bees
 
-			if not (not cfg.stickbug.enabled or cfg.vars.movement ~= "Tween") then
+			if cfg.stickbug.enabled then
 				stickBugChallenge()
 			end
 
@@ -57779,25 +58095,53 @@ do
 					reportStatus(3)
 					logger.log("Killing Tunnel Bear")
 					local vector2 = Vector3.new(403, 7, -37)
-					goTo(vector2, "Tunnel Bear")
-					pcall(function()
-						waitForLanding()
-						local forwardTarget = vector2 + Vector3.new(60, 0, 0)
-						getHumanoid():MoveTo(forwardTarget)
-						task.wait(0.1)
-						input.prepareInput()
-						input.pressKey(Enum.KeyCode.Space, true)
-						task.wait(0.25)
-						getHumanoid():MoveTo(forwardTarget)
-						input.prepareInput()
-						input.pressKey(Enum.KeyCode.Space)
-						task.wait(0.75)
-						if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
-							input.prepareInput()
-							input.pressKey(Enum.KeyCode.Space)
+					local tbWatchActive = true
+					local tbGlided = false
+					local function doTunnelParachute()
+						if tbGlided then return end
+						tbGlided = true
+						pcall(function()
+							local forwardTarget = vector2 + Vector3.new(100, 0, 0)
+							for step = 1, 2 do
+								local hum = getHumanoid()
+								if not hum or hum.Health <= 0 then break end
+								hum:MoveTo(forwardTarget)
+								local st = hum:GetState()
+								if st ~= Enum.HumanoidStateType.Freefall and st ~= Enum.HumanoidStateType.Jumping then
+									input.prepareInput()
+									input.pressKey(Enum.KeyCode.Space, true)
+									task.wait(0.22)
+								end
+								hum:MoveTo(forwardTarget)
+								input.prepareInput()
+								input.pressKey(Enum.KeyCode.Space)
+								task.wait(0.55)
+								if localPlayer.Character and (localPlayer.Character:FindFirstChild("Glider") or localPlayer.Character:FindFirstChild("Parachute")) then
+									input.prepareInput()
+									input.pressKey(Enum.KeyCode.Space)
+								end
+								task.wait(0.12)
+							end
+						end)
+					end
+					task.spawn(function()
+						while tbWatchActive and not tbGlided do
+							local rp = getRootPart()
+							if rp then
+								local p = rp.Position
+								if p.X > 340 and p.Y < 55 and p.Z > -90 and p.Z < 20 then
+									doTunnelParachute()
+									break
+								end
+							end
+							RunService.Heartbeat:Wait()
 						end
-						waitForLanding()
 					end)
+					goTo(vector2, "Tunnel Bear")
+					tbWatchActive = false
+					if not tbGlided then
+						doTunnelParachute()
+					end
 					local now = os.clock()
 					local v131 = nil
 					local v132 = nil
@@ -58064,12 +58408,15 @@ do
 							platform.Position = vector2
 						end
 
-						if distanceTo(vector2) > 50 then
-							goTo(Vector3.new(-450, 123, 483), "Crab Wait")
-							task.wait(8)
+						if cfg.vars.movement == "Tween" then
+							if distanceTo(vector2) > 50 then
+								goTo(Vector3.new(-450, 123, 483), "Crab Wait")
+								task.wait(8)
+							end
+							goTo(vector2 + Vector3.new(0, 10, 0), "Crab Platform")
+						else
+							climbToPlatform(vector2, "Crab Platform", true)
 						end
-
-						goTo(vector2 + Vector3.new(0, 10, 0), "Crab Platform")
 						local now, v131 = os.clock()
 
 						while not v131 and os.clock() - now < 6 do
@@ -58104,7 +58451,7 @@ do
 								local y = vector2.Y
 
 								if math.abs(getRootPart().Position.Y - y) > 10 then
-									goTo(vector2 + Vector3.new(0, 5, 0), "Crab Platform")
+									climbToPlatform(vector2, "Crab Platform", false)
 								end
 
 								local coconutCrab = cfg.combat.stingers and cfg.combat.wlstingers and cfg.combat.wlstingers["Coconut Crab"]
@@ -58131,6 +58478,8 @@ do
 						end
 
 						platform:Destroy()
+						state.platform = nil
+						clearClimbRamps()
 						local ok2 = nil
 
 						for i = 1, 4 do
@@ -63233,7 +63582,93 @@ do
 		end,
 	}
 
+	pcall(function()
+		local evFolder = ReplicatedStorage:FindFirstChild("Events")
+		local recvAlert = evFolder and evFolder:FindFirstChild("ReceiveAlert")
+		if recvAlert and recvAlert:IsA("RemoteEvent") then
+			connections:Add("honeystormAlert", recvAlert.OnClientEvent:Connect(function(msg)
+				if type(msg) == "string" then
+					local low = string.lower(msg)
+					if string.find(low, "honeystorm", 1, true) and string.find(low, "summon", 1, true) then
+						state.honeystormUntil = os.clock() + 26
+					end
+				end
+			end))
+		end
+	end)
+
+	local function isHoneystormActive()
+		if state.honeystormUntil and os.clock() < state.honeystormUntil then
+			return true
+		end
+		local fc = Lighting.FogColor
+		if Lighting.FogEnd <= 350 and fc.R > 0.85 and fc.G > 0.80 and fc.B > 0.40 and fc.B < 0.62 then
+			return true
+		end
+		return false
+	end
+
+	local function findNearestHoneystormField()
+		local rp = getRootPart()
+		if not rp then return nil end
+
+		local curF = getFieldAt(rp.Position)
+		if curF and availableFields[curF.Name] then
+			local cocoBlocked = curF.Name == "Coconut Field" and not mobCooldown(monsterSpawners.CoconutCrab)
+			local mondoBlocked = curF.Name == "Mountain Top Field" and tracked.mondo
+			if not cocoBlocked and not mondoBlocked then
+				return curF.Name
+			end
+		end
+
+		local bestName, bestDist = nil, math.huge
+		local zones = workspace:FindFirstChild("FlowerZones")
+		if zones then
+			for _, z in ipairs(zones:GetChildren()) do
+				if availableFields[z.Name] then
+					local cocoBlocked = z.Name == "Coconut Field" and not mobCooldown(monsterSpawners.CoconutCrab)
+					local mondoBlocked = z.Name == "Mountain Top Field" and tracked.mondo
+					if not cocoBlocked and not mondoBlocked then
+						local d = distanceTo(z.Position, true)
+						if d < bestDist then
+							bestDist = d
+							bestName = z.Name
+						end
+					end
+				end
+			end
+		end
+		return bestName or cfg.autofarm.field1
+	end
+
+	local function farmHoneystorm()
+		local targetField = findNearestHoneystormField()
+		if not targetField then return end
+		logger.log("Honeystorm: Looting on", targetField)
+		reportStatus(1, targetField)
+		setField(targetField)
+		pcall(goToField)
+
+		local startT = os.clock()
+		while cfg.autofarm.enabled and cfg.autofarm.farmhoneystorms and isHoneystormActive() and os.clock() - startT < 35 do
+			if not RunService.Heartbeat:Wait() then break end
+			local hum = getHumanoid()
+			if not hum or hum.Health <= 0 then break end
+			if getFieldAt(getRootPart().Position) ~= currentField then
+				pcall(goToField)
+			end
+			if cfg.combat.avoidmobs then
+				getAggroMobs()
+			end
+			farmStep({ loot = true })
+		end
+	end
+
 	local function v134()
+		if cfg.autofarm.farmhoneystorms and isHoneystormActive() then
+			farmHoneystorm()
+		end
+
 		if cfg.beesmas.roboparty then
 			doRoboParty()
 		end
@@ -64376,6 +64811,7 @@ do
 				end, "autofarm", "farmmarks")
 
 				farmFolder.AddSwitch("Farm Meteor Showers", nil, "autofarm", "farmmeteorshowers")
+				farmFolder.AddSwitch("Farm Honeystorms", nil, "autofarm", "farmhoneystorms")
 
 				farmFolder.AddSwitch("Farm Precise", function(n)
 					watchStations(n)
@@ -64734,6 +65170,10 @@ which bees and get all 3 targets if
 				watchBlooms(n)
 			end, "face", "blooms")
 
+			faceFolder.AddSwitch("Face Puffshrooms", function(n)
+				setFacing(n)
+			end, "face", "puffshrooms")
+
 			faceFolder.AddSwitch("Face Center", function(n)
 				setFacing(n)
 			end, "face", "center")
@@ -64893,13 +65333,8 @@ which bees and get all 3 targets if
 				local crabMethodDropdown = nil
 
 				crabMethodDropdown = crabFolder.AddDropdown("Kill Method", { "Walk", "Tween" }, nil, function(n)
-					if n == "Tween" and cfg.vars.movement == "Walk" then
-						ui.Notify("Coconut Crab", "Tween kill method requires\ntween movement")
-						crabMethodDropdown.Set("Walk")
-					else
-						combat2.crabmethod = n
-						saveConfig()
-					end
+					combat2.crabmethod = n
+					saveConfig()
 				end)
 
 				crabMethodDropdown.Set(combat2.crabmethod)
@@ -64924,7 +65359,7 @@ which bees and get all 3 targets if
 				snailFolder.AddSwitch("Auto Keep Old", nil, "amulet", "snail2")
 				snailFolder.AddAmuletModal("Shell Amulet", "snail")
 				local stickBugFolder = combat.AddFolder("Stick Bug Challenge", true)
-				controls["Auto Stick Bug"] = stickBugFolder.AddSwitch("Auto Stick Bug", nil, "stickbug", "enabled", { Tween = true })
+				controls["Auto Stick Bug"] = stickBugFolder.AddSwitch("Auto Stick Bug", nil, "stickbug", "enabled")
 				stickBugFolder.AddSwitch("Tween In Circle", nil, "stickbug", "circle", { Tooltip = "This is to avoid sticknymphs launching\nup and killing you" })
 				stickBugFolder.AddSwitch("Destroy Totems", nil, "stickbug", "totem")
 				stickBugFolder.AddSwitch("Collect Loot", nil, "stickbug", "loot")
@@ -65038,7 +65473,7 @@ which bees and get all 3 targets if
 				if state.beesmas then
 					mainQuestFolder.AddSwitch("Auto Bee Bear", nil, "autoquest", "beebear")
 					mainQuestFolder.AddSwitch("Auto Gummy Bear", nil, "autoquest", "gummybear")
-					mainQuestFolder.AddSwitch("Auto Stick Bug", nil, "autoquest", "stickbug", { Tween = true })
+					mainQuestFolder.AddSwitch("Auto Stick Bug", nil, "autoquest", "stickbug")
 				end
 
 				for _, questEntry in ipairs({
