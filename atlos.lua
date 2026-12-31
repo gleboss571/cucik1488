@@ -7050,7 +7050,11 @@ useToyAt = function(toyName, expectedPrompt, retried)
 			error("return", 0)
 		end
 	elseif input:pressActivateButton() ~= expectedPrompt then
-		controls["Use Red Cannon"].Set(false)
+		-- Не выключаем "Use Red Cannon" из-за промаха промпта на порталах/рогатке/других пушках
+		if toyName == "Red Cannon" then
+			logger.warn("Red Cannon prompt mismatch, retrying later")
+		end
+		task.wait(0.25)
 		error("return", 0)
 	else
 		secureCall(gameApi.Toys, localPlayer, toy)
@@ -7333,7 +7337,10 @@ do
 					if stuckTime > 0.25 then
 						stuckTime = 0
 						unstuckTries += 1
-						if unstuckTries <= 4 then
+						if unstuckTries >= 2 and waypoint.Position.Y - curPos.Y > 8 then
+							stopMovement()
+							return
+						elseif unstuckTries <= 3 then
 							smartUnstuck(waypoint.Position, unstuckTries)
 						else
 							stopMovement()
@@ -7395,7 +7402,14 @@ do
 			end
 
 			if cfg.vars.movement ~= "Tween" then
-				travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
+				local curF = getFieldAt(getRootPart().Position)
+				local curP = getRootPart() and getRootPart().Position
+				if currentFieldName == "Pine Tree Forest" and ((curF and curF.Name == "Pineapple Patch") or (curP and position.Y - curP.Y > 12)) then
+					logger.log("Direct smooth climb -> Pine Tree Forest")
+					pcall(climbToPlatform, position, currentFieldName, false)
+				else
+					travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
+				end
 			else
 				tweenTo(position + Vector3.new(0, (currentFieldName == "Coconut Field" or currentFieldName == "Stump Field") and 16 or 9, currentFieldName == "Coconut Field" and -10 or 0))
 			end
@@ -7414,10 +7428,10 @@ do
 					logger.warn(string.format("Failed to move to %s (x%d) | Player field: %s", fKey, fails, field and field.Name or "nil"))
 				end
 
-				if fails >= 3 and cfg.vars.movement ~= "Tween" then
+				if fails >= 2 and cfg.vars.movement ~= "Tween" then
 					state.fieldFailCount[fKey] = 0
 					local curP = getRootPart() and getRootPart().Position
-					if curP and position.Y - curP.Y > 30 then
+					if curP and position.Y - curP.Y > 20 then
 						logger.log("Fallback giant smooth ramp ->", fKey)
 						pcall(climbToPlatform, position, fKey, false)
 					else
@@ -42703,16 +42717,28 @@ do
 
 			if not (not amuletKind or not cfg.amulet[amuletKind .. "2"] and not (not cfg.amulet[amuletKind .. "4"] or not string.find(text, cfg.amulet[amuletKind .. "3"]))) then
 				local noButton = rewardsPopUp.NoButton
+				local closeT0 = os.clock()
 
-				while (not blockingGui or not blockingGui.Visible) and rewardsPopUp.Visible do
+				while (not blockingGui or not blockingGui.Visible) and rewardsPopUp.Visible and (os.clock() - closeT0) < 3 do
+					if firesignal then
+						pcall(firesignal, noButton.MouseButton1Click)
+						pcall(firesignal, noButton.Activated)
+					end
 					input:pressButton(noButton, true, true)
+					RunService.Heartbeat:Wait()
 				end
 			elseif amuletKind then
 				if not amuletMatches(cfg.amulet[amuletKind .. "4"], text) then
 					local noButton = rewardsPopUp.NoButton
+					local closeT0 = os.clock()
 
-					while (not blockingGui or not blockingGui.Visible) and rewardsPopUp.Visible do
+					while (not blockingGui or not blockingGui.Visible) and rewardsPopUp.Visible and (os.clock() - closeT0) < 3 do
+						if firesignal then
+							pcall(firesignal, noButton.MouseButton1Click)
+							pcall(firesignal, noButton.Activated)
+						end
 						input:pressButton(noButton, true, true)
+						RunService.Heartbeat:Wait()
 					end
 				else
 					local questionBox = localPlayer.PlayerGui.ScreenGui.QuestionBox
@@ -42720,14 +42746,25 @@ do
 					local now = os.clock()
 
 					while not questionBox.Visible and os.clock() - now < 2 do
+						if firesignal then
+							pcall(firesignal, yesButton.MouseButton1Click)
+							pcall(firesignal, yesButton.Activated)
+						end
 						input:pressButton(yesButton, true, true)
+						RunService.Heartbeat:Wait()
 					end
 
 					if questionBox.Visible then
 						local yesButton2 = questionBox.Box.YesButton
+						local qT0 = os.clock()
 
-						while questionBox.Visible do
+						while questionBox.Visible and (os.clock() - qT0) < 3 do
+							if firesignal then
+								pcall(firesignal, yesButton2.MouseButton1Click)
+								pcall(firesignal, yesButton2.Activated)
+							end
 							input:pressButton(yesButton2, true, true)
+							RunService.Heartbeat:Wait()
 						end
 					end
 				end
@@ -42933,9 +42970,15 @@ do
 
 		if windShrineGui.Visible then
 			local cancelButton = windShrineGui.Box.CancelButton
+			local wsT0 = os.clock()
 
-			while windShrineGui.Visible do
+			while windShrineGui.Visible and (os.clock() - wsT0) < 3 do
+				if firesignal then
+					pcall(firesignal, cancelButton.MouseButton1Click)
+					pcall(firesignal, cancelButton.Activated)
+				end
 				input:pressButton(cancelButton, true, true)
+				RunService.Heartbeat:Wait()
 			end
 
 			local now = os.clock()
@@ -42951,17 +42994,29 @@ do
 
 		if questionBox.Visible then
 			local noButton = questionBox.Box.NoButton
+			local qbT0 = os.clock()
 
-			while questionBox.Visible do
+			while questionBox.Visible and (os.clock() - qbT0) < 3 do
+				if firesignal then
+					pcall(firesignal, noButton.MouseButton1Click)
+					pcall(firesignal, noButton.Activated)
+				end
 				input:pressButton(noButton, true, true)
+				RunService.Heartbeat:Wait()
 			end
 		end
 
 		if quantityBox.Visible then
 			local cancelButton = quantityBox.Box.CancelButton
+			local qtT0 = os.clock()
 
-			while quantityBox.Visible do
+			while quantityBox.Visible and (os.clock() - qtT0) < 3 do
+				if firesignal then
+					pcall(firesignal, cancelButton.MouseButton1Click)
+					pcall(firesignal, cancelButton.Activated)
+				end
 				input:pressButton(cancelButton, true, true)
+				RunService.Heartbeat:Wait()
 			end
 		end
 
@@ -56778,170 +56833,45 @@ do
 								end
 							end
 						end
-						-- Прямой спавн Stick Bug через SelectNPCOption (и бесплатный, и за 50 тикетов — без диалога и зависающего "Pay 50 Tickets?")
-						do
-							local evFolder = ReplicatedStorage:FindFirstChild("Events")
-							local selRemote = evFolder and evFolder:FindFirstChild("SelectNPCOption")
-							if selRemote then
-								local actionTag = cfg.stickbug.tickets and "StartPaidStickBugEvent" or "StartFreeStickBugEvent"
-								pcall(function()
-									selRemote:FireServer("StartFreeStickBugEvent")
-								end)
-								local waitSb = os.clock()
-								while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitSb < 2 do
-									RunService.Heartbeat:Wait()
-								end
-								if cfg.stickbug.tickets and (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) then
-									pcall(function()
-										selRemote:FireServer(actionTag)
-									end)
-									local waitPaid = os.clock()
-									while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitPaid < 3 do
-										RunService.Heartbeat:Wait()
-									end
-								end
-								clearClimbRamps()
-								if sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9 then
-									if not cfg.stickbug.tickets then
-										setTimer("Stick Bug", os.time() + 129600)
-									end
-									stickBugChallenge()
-								else
-									setTimer("Stick Bug", os.time() + 3600)
-								end
-								return
-							end
+						-- ТОЛЬКО прямой ремоут SelectNPCOption (диалог Stick Bug полностью удалён)
+						task.wait(0.15)
+						local evFolder = ReplicatedStorage:FindFirstChild("Events") or ReplicatedStorage:WaitForChild("Events", 3)
+						local selRemote = evFolder and (evFolder:FindFirstChild("SelectNPCOption") or evFolder:WaitForChild("SelectNPCOption", 3))
+						if not selRemote then
+							clearClimbRamps()
+							logger.warn("Stick Bug remote SelectNPCOption not found")
+							setTimer("Stick Bug", os.time() + 3600)
+							return
 						end
 
-						local npc = localPlayer.PlayerGui.ScreenGui.NPC
-						input:open(npc, "Stick Bug", "NPCs", stickBug)
-						local optionFrame = npc.OptionFrame
+						pcall(function()
+							selRemote:FireServer("StartFreeStickBugEvent")
+						end)
+						local waitSb = os.clock()
+						while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitSb < 2 do
+							RunService.Heartbeat:Wait()
+						end
 
-						if not (not optionFrame.Visible or not optionFrame.Option2.Visible) then
-							input:pressButton(optionFrame.Option2, true, true)
-							local now = os.clock()
-
-							while not string.find(npc.TextBox.Text, "Hey there") and os.clock() - now < 2 do
+						if cfg.stickbug.tickets and (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) then
+							pcall(function()
+								selRemote:FireServer("StartPaidStickBugEvent")
+							end)
+							local waitPaid = os.clock()
+							while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - waitPaid < 3 do
 								RunService.Heartbeat:Wait()
 							end
 						end
 
-						if not string.find(npc.TextBox.Text, "Hey there") then
-							setTimer("Stick Bug", os.time() + 3600)
-							skipDialog(npc, true)
-							clearClimbRamps()
+						clearClimbRamps()
+						if sbChallengeInfo.Visible and sbChallengeInfo.Position.X.Scale < 0.9 then
+							if not cfg.stickbug.tickets then
+								setTimer("Stick Bug", os.time() + 129600)
+							end
+							stickBugChallenge()
 						else
-							local questionBox = localPlayer.PlayerGui.ScreenGui.QuestionBox
-							local now, v122 = os.clock()
-							local exitTo = nil
-							local text
-
-							while true do
-								if not npc.Visible or not (os.clock() - now < 4) then
-									exitTo = 1
-									break
-								else
-									if not RunService.Heartbeat:Wait() then
-										exitTo = 1
-										break
-									elseif not questionBox.Visible then
-										local optionFrame2 = npc.OptionFrame
-										local option1 = optionFrame2.Visible and optionFrame2.Option1
-
-										if not option1 then
-											option1 = npc.ButtonOverlay
-											input:pressButton(option1, true, true)
-											continue
-										elseif option1.TextTransparency == 0 or not cfg.stickbug.tickets then
-											if option1.TextTransparency == 0 then
-												input:pressButton(option1, true, true)
-												continue
-											else
-												text = optionFrame2.Option1.Text
-												local timeText = string.match(text, "%(([^)]+)%)")
-
-												if timeText then
-													local timeDigits = string.gsub(timeText, "s", "")
-													local daysPart = nil
-													local hoursPart = nil
-													local minutesPart = nil
-													local v128, colonCount = string.gsub(timeDigits, ":", "")
-													local secondsPart
-
-													if colonCount == 3 then
-														daysPart, hoursPart, minutesPart, secondsPart = string.match(timeDigits, "(%d+):(%d+):(%d+):(%d+)")
-													elseif colonCount ~= 2 then
-														if colonCount ~= 1 then
-															secondsPart = string.match(timeDigits, "%d+")
-														else
-															minutesPart, secondsPart = string.match(timeDigits, "(%d+):(%d+)")
-														end
-													else
-														hoursPart, minutesPart, secondsPart = string.match(timeDigits, "(%d+):(%d+):(%d+)")
-													end
-
-													local now2 = os.time()
-
-													if daysPart then
-														now2 += tonumber(daysPart) * 86400
-													end
-
-													if hoursPart then
-														now2 += tonumber(hoursPart) * 3600
-													end
-
-													if minutesPart then
-														now2 += tonumber(minutesPart) * 60
-													end
-
-													if secondsPart then
-														now2 += tonumber(secondsPart)
-													end
-
-													setTimer("Stick Bug", now2)
-													option1 = optionFrame2.Option3
-													v122 = true
-													input:pressButton(option1, true, true)
-													continue
-												end
-											end
-										else
-											input:pressButton(optionFrame2.Option2, true, true)
-											continue
-										end
-									else
-										input:questionBox(cfg.stickbug.tickets, 2, true)
-										continue
-									end
-
-									break
-								end
-							end
-
-							if exitTo ~= 1 then
-								logger.warn(text, color)
-								setTimer("Stick Bug", os.time() + 3600)
-								clearClimbRamps()
-								return
-							end
-
-							clearClimbRamps()
-
-							if not v122 then
-								local now2 = os.clock()
-
-								while (not sbChallengeInfo.Visible or sbChallengeInfo.Position.X.Scale > 0.9) and os.clock() - now2 < 4 do
-									RunService.Heartbeat:Wait()
-								end
-
-								if not (not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9)) then
-									setTimer("Stick Bug", os.time() + 129600)
-									stickBugChallenge()
-								else
-									setTimer("Stick Bug", os.time() + 3600)
-								end
-							end
+							setTimer("Stick Bug", os.time() + 3600)
 						end
+						return
 					end
 				end
 			end
