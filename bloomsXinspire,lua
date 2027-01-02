@@ -1,12 +1,5 @@
--- ============================================================================
--- BSS Unified: Petal TP v10.5 + Inspire Auto Refresh v3.3 + Star Shower FIFO
--- ============================================================================
--- Управление:
---   G  (PT.Key("R"))                — вкл/выкл Petal TP (по умолчанию OFF)
---   F6 (InspireShower.SetBind("H")) — вкл/выкл Inspire + Star Shower (по умолчанию ON)
---   PT.Stop() / InspireShower.Stop() / getgenv().__petalInspireStop() — полная выгрузка
--- Общий мьютекс: Petal TP не перебивает активный hold Inspire/Shower, и наоборот.
--- ============================================================================
+-- Petal TP v11.2 (Pepper Only Petals [G] + Instant Atlas-style Shower & Duped Inspire [H] + Clean Unload)
+-- Выгрузка: getgenv().__petalStop() или PT.Stop()
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -15,33 +8,40 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 
 local LP = Players.LocalPlayer
-local Events = ReplicatedStorage:WaitForChild("Events")
-local ServerBuffEvent = Events:WaitForChild("ServerBuffEvent")
+local Events = ReplicatedStorage:FindFirstChild("Events")
 
--- Выгружаем любые предыдущие копии (отдельные или объединённые)
-if getgenv().__petalInspireStop then pcall(getgenv().__petalInspireStop) end
-if getgenv().__petalStop then pcall(getgenv().__petalStop) end
-if getgenv().__inspireShowerStop then pcall(getgenv().__inspireShowerStop) end
+if getgenv().__petalStop then
+	pcall(getgenv().__petalStop)
+end
 
--- ============================================================================
--- ОБЩИЕ НАСТРОЙКИ И СОСТОЯНИЕ
--- ============================================================================
+-- ===============================
+-- НАСТРОЙКИ
+-- ===============================
+local PETAL_TOGGLE_KEY    = Enum.KeyCode.G -- вкл/выкл петалы (только Pepper)
+local EXTRA_TOGGLE_KEY    = Enum.KeyCode.Z -- вкл/выкл Star Shower + Duped Inspire
 
-local conns = {}
-local threads = {}
-
--- Настройки Petal TP
-local PETAL_TOGGLE_KEY    = Enum.KeyCode.G
-local TP_INTERVAL         = 3.5
-local PETAL_WAIT          = 0.11
+local TP_INTERVAL         = 1.5
+local PETAL_WAIT          = 0.11 -- макс. ожидание петала
+local EXTRA_WAIT          = 0.35 -- макс. ожидание дюп-инспайра / шовера
+local EXTRA_COOLDOWN      = 0    -- без паузы между ТП за шовером / дюп-инспайром
 local RED_URGENT          = 3
-local RED_PETAL_OVER_INSPIRE = 2.0 -- если Red Petal < 2.0с и есть Red Petal в зоне — перебивает Inspire/Shower
 local RED_URGENT_COOLDOWN = 0.25
 local REFRESH_THRESHOLD   = 2
 local BUFF_CAP            = 4
-local PETAL_LOGS          = false
-local PETAL_DEBUG         = false
+local LOGS                = false
+local DEBUG_LOGS          = false
 
+-- Детект Duped Inspire и Star Shower (как в Atlas, без задержки)
+local INSPIRE_TOKEN_ID    = 2000457501
+local DUPED_DROP_Y        = 10    -- как в Atlas: token.Position - Vector3.new(0, 10, 0) (на уровень поля)
+local DUPED_MIN_AGE       = 0     -- без задержки после появления дюп-токена
+local SHOWER_MAX_SIZE_X   = 10    -- как в Atlas: WarningDisk с Size.X < 10 это Star Shower (не кокосы)
+local SHOWER_Y_OFFSET     = 1.5   -- смещение по Y для WarningDisk
+local COLLECT_SHOWER      = true
+local COLLECT_DUPED_INSP  = true
+local EXTRA_REQUIRE_BEES  = false -- true = требовать все пчёлы в BEE_ZONE и для шовера/дюпа
+
+-- ЗОНА ПЧЁЛ (XZ прямоугольник, Y игнорируется)
 local BEE_ZONE = {
 	minX = -537.67,
 	maxX = -444.33,
@@ -49,11 +49,8 @@ local BEE_ZONE = {
 	maxZ = 590.94,
 }
 
+-- ТОЛЬКО PEPPER
 local HEIGHT_ZONES = {
-	{ min = 20,  max = 30,  tpMin = 27, minX = -254.52, maxX = -166.23, minZ = 105.47, maxZ = 244.76, name = "Sunflower" },
-	{ min = 36,  max = 47,  tpMin = 43, minX = -403,    maxX = -258,    minZ = 83,     maxZ = 175,    name = "Rose" },
-	{ min = 44,  max = 50,  tpMin = 44, minX = -222.51, maxX = -136.08, minZ = -62.96, maxZ = 40.55,  name = "Strawberry" },
-	{ min = 87,  max = 100, tpMin = 94, name = "Coconut" },
 	{ min = 115, max = 150, interval = 1.5, name = "Pepper" },
 }
 
@@ -97,125 +94,30 @@ local VIP_PETALS = {
 	["Violet Petal"]     = true,
 }
 
-local CAM_BIND_NAME = "UnifiedTP_CamLock"
+local CAM_BIND_NAME = "TPv11_CamLock"
 
--- Настройки Inspire + Star Shower
-local INSPIRE_TOGGLE_KEY = Enum.KeyCode.F6
-local inspireEnabled = true
-
-local ABILITY_TOKEN_MULTIPLIER = 1.21
-local DIGITAL_BEE_LEVEL = 23
-
-local INSPIRE_BASE_LIFETIME = 8
-local TOKEN_LINK_BASE_LIFETIME = 4
-
-local DUPED_HEIGHT_THRESHOLD = 5
-local DUPED_RAYCAST_DEPTH = 30
-
-local INSPIRE_BUFF_REFRESH_THRESHOLD = 0.5
-local INSPIRE_TOKEN_URGENT_THRESHOLD = 0.5
-local DUPED_BUFF_REFRESH_THRESHOLD = 1.6
-
-local NORMAL_INSPIRE_HOLD = 0.12
-local NORMAL_INSPIRE_MAX_RETRIES = 1
-local DUPED_INSPIRE_HOLD = 1.1
-
-local DUPED_INTERRUPT_MIN_TOKEN_LIFE = 7.0
-local DUPED_INTERRUPT_MIN_BUFF = 0.8
-
-local TOKEN_PICKED_RISE_THRESHOLD = 0.15
-local TOKEN_PICKED_TRANSPARENCY = 0.25
-local TOKEN_PICKED_GRACE = 0.3
-
-local SHOWER_ENABLED = true
-local SHOWER_MAX_SIZE_X = 10.0
-local SHOWER_MAX_DIST = 90
-local SHOWER_ARRIVE_AT = 1.45
-local SHOWER_MAX_HOLD = 2.0
-local SHOWER_MAX_AGE = 3.5
-local SHOWER_EMERGENCY_BUFF_REM = 0.6
-local SHOWER_VS_INSPIRE_THRESHOLD = 2.0
-
-local TELEPORT_COOLDOWN = 0
-
-local PROTECTED_RADIUS = 5.5
-local WALL_SEGMENTS = 16
-local WALL_HEIGHT = 30
-local WALL_THICKNESS = 1.6
-local WALL_ARC_SCALE = 1.15
-
-local INSPIRE_LOGS = true
-
-local INSPIRE_ID = 2000457501
-local TOKEN_LINK_ID = 1629547638
-
--- Состояние Petal TP
 local petalEnabled = false
-local petalBusy = false
-local trackedPetals = {}
+local extraEnabled = false
+local busy = false
+
+local trackedPetals   = {} -- [BasePart] = true
+local trackedShowers  = {} -- [BasePart] = true
+local trackedInspires = {} -- [BasePart] = { spawnedAt = num, retries = 0, nextTry = 0 }
+
 local hasFestiveBlessing = false
-local lastPetalTPTime = 0
+local lastTPTime = 0
+local lastExtraTPTime = 0
 local lastZoneInterval = TP_INTERVAL
 local beesInZone = false
-local livePetalBuffs = {}
-local petalBuffApplySeq = {}
 
--- Состояние Inspire + Star Shower
-local walls = {}
-local activeTokens = {}
-local showerQueue = {}
-local showerByPart = {}
-local nextShowerSeq = 0
+local conns = {}
+local threads = {}
 
-local inspireBuffEnd = 0
-local inspireBuffActive = false
-local inspireApplyCount = 0
-
-local lastInspireTP = 0
-local inspireBusy = false
-
-local holdMode = nil -- nil | "DUPED_INSPIRE" | "NORMAL_TOKEN" | "SHOWER"
-local holdUntil = 0
-local holdStartedAt = 0
-local holdPart = nil
-local holdData = nil
-local holdReason = ""
-local holdShowerSeq = 0
-local showerApplySeq = 0
-
-local freezeActive = false
-local freezeLabel = ""
-local freezeLockPos = nil
-local freezeConnection = nil
-
-local lastDecision = ""
-local statsLoaded = false
-
--- ============================================================================
--- ОБЩИЕ ХЕЛПЕРЫ
--- ============================================================================
-
-local function ilog(...)
-	if INSPIRE_LOGS then
-		print("[InspireShower]", ...)
-	end
-end
-
-local function getHRP()
-	local c = LP and LP.Character
-	if not c then return nil, nil end
-	return c:FindFirstChild("HumanoidRootPart"), c:FindFirstChildOfClass("Humanoid")
-end
-
-local function getRoot()
-	local hrp = getHRP()
-	return hrp
-end
-
-local function getHumanoid()
-	local _, hum = getHRP()
-	return hum
-end
+-- ===============================
+-- BUFF TRACKING
+-- ===============================
+local liveBuffs = {}
+local buffApplySeq = {}
 
 local function getServerNow()
 	local ok, v = pcall(function()
@@ -227,865 +129,101 @@ local function getServerNow()
 	return os.time()
 end
 
-local function resolveKeyCode(key)
-	if typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode then
-		return key
-	end
-	if type(key) == "string" then
-		local clean = key:gsub("^Enum%.KeyCode%.", "")
-		for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do
-			if item.Name:lower() == clean:lower() then
-				return item
-			end
-		end
-	end
-	return nil
-end
-
--- ============================================================================
--- ОБЩИЙ ТРЕКИНГ БАФФОВ И СТАТОВ (Petal + Inspire + AM/DGL)
--- ============================================================================
-
-local function recordPetalBuff(name, remaining)
+local function recordBuff(name, remaining)
 	if remaining > 0 then
-		livePetalBuffs[name] = tick() + remaining
+		liveBuffs[name] = tick() + remaining
 	end
 end
 
-local function getPetalBuffRemaining(name)
-	local exp = livePetalBuffs[name]
+local function getBuffRemaining(name)
+	local exp = liveBuffs[name]
 	if exp and tick() < exp then
 		return exp - tick()
 	end
 	return 0
 end
 
-local function countActivePetalBuffs()
+local function countActiveBuffs()
 	local count = 0
 	for name in pairs(PETAL_COLORS) do
-		if getPetalBuffRemaining(name) > 0 then
+		if getBuffRemaining(name) > 0 then
 			count += 1
 		end
 	end
 	return count
 end
 
-local function getInspireBuffRemaining()
-	if not inspireBuffActive then return 0 end
-	local remaining = inspireBuffEnd - getServerNow()
-	if remaining <= 0 then
-		inspireBuffActive = false
-		inspireBuffEnd = 0
-		return 0
-	end
-	return remaining
-end
-
-local function calculateTokenLifetime(id, duped)
-	local base
-	if id == INSPIRE_ID then
-		base = INSPIRE_BASE_LIFETIME
-	elseif id == TOKEN_LINK_ID then
-		base = TOKEN_LINK_BASE_LIFETIME
-	else
-		return 0
-	end
-	local normal = base * ABILITY_TOKEN_MULTIPLIER
-	if not duped then return normal end
-	return normal * (2 + 0.05 * (DIGITAL_BEE_LEVEL - 1))
-end
-
-local function refreshActiveTokenLifetimes()
-	for part, data in pairs(activeTokens) do
-		if data and not data.picked and not data.teleported and part and part.Parent then
-			local newLife = calculateTokenLifetime(data.id, data.duped)
-			if newLife > 0 then
-				data.totalLifetime = newLife
-				data.expiresAt = data.startTime + newLife
-			end
-		end
-	end
-end
-
--- Единый слушатель ServerBuffEvent (Petal + Festive Blessing + Inspire)
-table.insert(conns, ServerBuffEvent.OnClientEvent:Connect(function(action, buffName, arg3, arg4, ...)
-	-- 1) Petal buffs
-	if PETAL_COLORS[buffName] then
-		if action == "Apply" then
-			local dur = 8
-			if type(arg4) == "number" then
-				dur = arg4
-			elseif type(arg3) == "number" and arg3 < 1000 then
-				dur = arg3
-			end
-			recordPetalBuff(buffName, dur)
-			petalBuffApplySeq[buffName] = (petalBuffApplySeq[buffName] or 0) + 1
-			if PETAL_DEBUG then
-				print("[SBE] Apply " .. buffName .. " dur=" .. dur)
-			end
-		elseif action == "Remove" then
-			livePetalBuffs[buffName] = nil
-			if PETAL_DEBUG then
-				print("[SBE] Remove " .. buffName)
-			end
-		end
-	end
-
-	-- 2) Festive Blessing
-	if buffName == "Festive Blessing" then
-		if action == "Apply" then
-			hasFestiveBlessing = true
-		elseif action == "Remove" then
-			hasFestiveBlessing = false
-		end
-	end
-
-	-- 3) Inspire buff (любой action ~= "Remove")
-	if buffName == "Inspire" then
-		if action == "Remove" then
-			inspireBuffEnd = 0
-			inspireBuffActive = false
-			ilog("INSPIRE REMOVE")
-		else
-			local startTime = tonumber(arg3)
-			local duration = tonumber(arg4)
-			if not startTime or not duration then
-				local args = { ... }
-				for _, value in ipairs(args) do
-					if type(value) == "table" then
-						if not startTime then startTime = tonumber(value.Start) end
-						if not duration then duration = tonumber(value.Dur) end
-					end
+local SBE = Events and Events:FindFirstChild("ServerBuffEvent")
+if SBE then
+	table.insert(conns, SBE.OnClientEvent:Connect(function(action, buffName, arg3, arg4)
+		if PETAL_COLORS[buffName] then
+			if action == "Apply" then
+				local dur = 8
+				if type(arg4) == "number" then
+					dur = arg4
+				elseif type(arg3) == "number" and arg3 < 1000 then
+					dur = arg3
+				end
+				recordBuff(buffName, dur)
+				buffApplySeq[buffName] = (buffApplySeq[buffName] or 0) + 1
+				if DEBUG_LOGS then
+					print("[SBE] Apply " .. buffName .. " dur=" .. dur)
+				end
+			elseif action == "Remove" then
+				liveBuffs[buffName] = nil
+				if DEBUG_LOGS then
+					print("[SBE] Remove " .. buffName)
 				end
 			end
-			if startTime and duration then
-				inspireBuffEnd = startTime + duration
-				inspireBuffActive = true
-				inspireApplyCount += 1
-				ilog(string.format("INSPIRE %s #%d | dur=%.2fs | rem=%.2fs",
-					tostring(action), inspireApplyCount, duration, math.max(0, inspireBuffEnd - getServerNow())))
+		end
+		if buffName == "Festive Blessing" then
+			if action == "Apply" then
+				hasFestiveBlessing = true
+			elseif action == "Remove" then
+				hasFestiveBlessing = false
 			end
 		end
-	end
-end))
+	end))
+end
 
--- Единый поллер RetrievePlayerStats (обновляет и Petal-баффы, и AM/DGL)
 table.insert(threads, task.spawn(function()
 	while true do
-		local fn = Events:FindFirstChild("RetrievePlayerStats")
-		if fn and fn:IsA("RemoteFunction") then
+		local fn = Events and Events:FindFirstChild("RetrievePlayerStats")
+		if fn then
 			local ok, stats = pcall(fn.InvokeServer, fn)
 			if ok and type(stats) == "table" then
 				local nowServer = getServerNow()
 				local festive = false
-				local foundAM, foundDGL = nil, nil
-				local visited = {}
-
-				local function scan(data, depth)
-					if type(data) ~= "table" or visited[data] or depth > 10 then return end
+				local function scan(data, visited)
+					if type(data) ~= "table" or visited[data] then return end
 					visited[data] = true
-
-					local src = rawget(data, "Src")
-					local startT = rawget(data, "Start")
-					local durT = rawget(data, "Dur")
-					if src and type(startT) == "number" and type(durT) == "number" then
-						if PETAL_COLORS[src] then
-							local rem = (startT + durT) - nowServer
-							if rem > 0 and rem > getPetalBuffRemaining(src) then
-								recordPetalBuff(src, rem)
-							end
-						elseif src == "Festive Blessing" then
-							if (startT + durT) - nowServer > 0 then
-								festive = true
+					if data.Src and data.Start and data.Dur then
+						if PETAL_COLORS[data.Src] then
+							local rem = (data.Start + data.Dur) - nowServer
+							if rem > 0 and rem > getBuffRemaining(data.Src) then
+								recordBuff(data.Src, rem)
 							end
 						end
-					end
-
-					if not foundAM then
-						local atl = rawget(data, "AbilityTokenLifespan")
-						if type(atl) == "table" then
-							local v = tonumber(rawget(atl, "_"))
-							if v and v > 0 then foundAM = v end
+						if data.Src == "Festive Blessing" then
+							local rem = (data.Start + data.Dur) - nowServer
+							if rem > 0 then festive = true end
 						end
 					end
-
-					if not foundDGL and rawget(data, "Type") == "Digital" then
-						local lvl = tonumber(rawget(data, "Lvl"))
-						if lvl and lvl > 0 then foundDGL = lvl end
-					end
-
 					for _, v in pairs(data) do
-						if type(v) == "table" then
-							scan(v, depth + 1)
-						end
+						if type(v) == "table" then scan(v, visited) end
 					end
 				end
-
-				scan(stats, 0)
+				scan(stats, {})
 				hasFestiveBlessing = festive
-
-				local changed = false
-				if foundAM and foundAM > 0 and foundAM ~= ABILITY_TOKEN_MULTIPLIER then
-					ABILITY_TOKEN_MULTIPLIER = foundAM
-					changed = true
-				end
-				if foundDGL and foundDGL > 0 and foundDGL ~= DIGITAL_BEE_LEVEL then
-					DIGITAL_BEE_LEVEL = foundDGL
-					changed = true
-				end
-				if changed then
-					refreshActiveTokenLifetimes()
-				end
-				if not statsLoaded or changed then
-					statsLoaded = true
-					ilog(string.format("STATS -> AM=%.2f | DGL=%d", ABILITY_TOKEN_MULTIPLIER, DIGITAL_BEE_LEVEL))
-				end
 			end
 		end
 		task.wait(10)
 	end
 end))
 
--- ============================================================================
--- МОДУЛЬ 1: INSPIRE AUTO REFRESH + STAR SHOWER FIFO
--- ============================================================================
-
-local function getTextureId(texture)
-	if type(texture) ~= "string" then return nil end
-	local id = texture:match("id=(%d+)") or texture:match("rbxassetid://(%d+)")
-	return id and tonumber(id)
-end
-
-local function getTokenId(obj)
-	if not obj or obj.Name ~= "C" or not obj:IsA("BasePart") then return nil end
-	local front = obj:FindFirstChild("FrontDecal")
-	if not front or not front:IsA("Decal") then return nil end
-	local id = getTextureId(front.Texture)
-	if id == INSPIRE_ID or id == TOKEN_LINK_ID then return id end
-	return nil
-end
-
-local function isShowerDisk(obj)
-	if not obj or obj.Name ~= "WarningDisk" or not obj:IsA("BasePart") then return false end
-	if obj.Size.X >= SHOWER_MAX_SIZE_X then return false end
-	if obj.BrickColor and obj.BrickColor.Name == "Royal purple" then return false end
-	return true
-end
-
-local groundRayParams = RaycastParams.new()
-groundRayParams.FilterType = Enum.RaycastFilterType.Exclude
-groundRayParams.IgnoreWater = true
-
-local function buildExcludeList(extraPart)
-	local exclude = {}
-	if extraPart then table.insert(exclude, extraPart) end
-	local char = LP and LP.Character
-	if char then table.insert(exclude, char) end
-	local collectibles = Workspace:FindFirstChild("Collectibles")
-	if collectibles then table.insert(exclude, collectibles) end
-	local particles = Workspace:FindFirstChild("Particles")
-	if particles then table.insert(exclude, particles) end
-	local flowers = Workspace:FindFirstChild("Flowers")
-	if flowers then table.insert(exclude, flowers) end
-	for _, group in pairs(walls) do
-		for _, wp in ipairs(group) do
-			table.insert(exclude, wp)
-		end
-	end
-	return exclude
-end
-
-local function getTargetPos(targetPos, extraExclude)
-	local root = getRoot()
-	if root and math.abs(targetPos.Y - root.Position.Y) <= 12 then
-		return Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
-	end
-	groundRayParams.FilterDescendantsInstances = buildExcludeList(extraExclude)
-	local res = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 4, targetPos.Z), Vector3.new(0, -DUPED_RAYCAST_DEPTH, 0), groundRayParams)
-	if res then
-		return Vector3.new(targetPos.X, res.Position.Y + 2.0, targetPos.Z)
-	end
-	return Vector3.new(targetPos.X, root and root.Position.Y or targetPos.Y, targetPos.Z)
-end
-
-local function isDuped(part)
-	groundRayParams.FilterDescendantsInstances = buildExcludeList(part)
-	local res = Workspace:Raycast(part.Position, Vector3.new(0, -DUPED_RAYCAST_DEPTH, 0), groundRayParams)
-	if res then
-		local h = part.Position.Y - res.Position.Y
-		return h > DUPED_HEIGHT_THRESHOLD, h, "RAY"
-	end
-	local root = getRoot()
-	if not root then return false, 0, "NONE" end
-	local h = part.Position.Y - root.Position.Y
-	return h > DUPED_HEIGHT_THRESHOLD, h, "ROOT_FALLBACK"
-end
-
-local function getTokenRemaining(data)
-	return math.max(0, data.expiresAt - tick())
-end
-
-local function tokenKind(id)
-	if id == INSPIRE_ID then return "Inspire"
-	elseif id == TOKEN_LINK_ID then return "Token Link" end
-	return "Unknown"
-end
-
-local function isTokenUsable(part, data)
-	return data ~= nil
-		and not data.teleported
-		and not data.picked
-		and part ~= nil
-		and part.Parent ~= nil
-		and getTokenRemaining(data) > 0
-end
-
-local function freezeCharacter(lockPosition, label, useAnchor)
-	local root, hum = getHRP()
-	if not root then return end
-
-	freezeActive = true
-	freezeLabel = label or "LOCK"
-	freezeLockPos = lockPosition
-
-	if hum then hum.AutoRotate = false end
-	if useAnchor then root.Anchored = true end
-
-	if freezeConnection then freezeConnection:Disconnect() end
-	freezeConnection = RunService.Heartbeat:Connect(function()
-		if not freezeActive or not freezeLockPos then return end
-		local r = getRoot()
-		if r then
-			if useAnchor and not r.Anchored then r.Anchored = true end
-			r.CFrame = CFrame.new(freezeLockPos.X, r.Position.Y, freezeLockPos.Z) * r.CFrame.Rotation
-			local vel = r.AssemblyLinearVelocity
-			r.AssemblyLinearVelocity = Vector3.new(0, useAnchor and 0 or vel.Y, 0)
-			r.AssemblyAngularVelocity = Vector3.zero
-		end
-	end)
-
-	root.CFrame = CFrame.new(lockPosition.X, root.Position.Y, lockPosition.Z) * root.CFrame.Rotation
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-	ilog(string.format("FREEZE ON [%s] | anchor=%s | XZ=(%.1f,%.1f)", freezeLabel, tostring(useAnchor == true), lockPosition.X, lockPosition.Z))
-end
-
-local function unfreezeCharacter()
-	local root, hum = getHRP()
-	if freezeConnection then
-		freezeConnection:Disconnect()
-		freezeConnection = nil
-	end
-	if root then
-		root.Anchored = false
-		local vel = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
-	if hum then
-		hum.AutoRotate = true
-		if freezeActive then
-			hum:ChangeState(Enum.HumanoidStateType.Running)
-		end
-	end
-	if freezeActive then
-		ilog("FREEZE OFF [" .. freezeLabel .. "]")
-	end
-	freezeActive = false
-	freezeLockPos = nil
-	freezeLabel = ""
-end
-
-local function clearInspireHold()
-	unfreezeCharacter()
-	holdMode = nil
-	holdUntil = 0
-	holdPart = nil
-	holdData = nil
-	holdReason = ""
-	holdShowerSeq = 0
-	inspireBusy = false
-end
-
-local function destroyWall(part)
-	local group = walls[part]
-	if not group then return end
-	for _, wp in ipairs(group) do
-		if wp and wp.Parent then wp:Destroy() end
-	end
-	walls[part] = nil
-end
-
-local function destroyAllWalls()
-	for part in pairs(walls) do
-		destroyWall(part)
-	end
-end
-
-local function createWall(part)
-	if not inspireEnabled or not part or not part.Parent or walls[part] then return end
-	local group = {}
-	local circumference = 2 * math.pi * PROTECTED_RADIUS
-	local segmentLength = (circumference / WALL_SEGMENTS) * WALL_ARC_SCALE
-	local centerY = part.Position.Y
-	for i = 1, WALL_SEGMENTS do
-		local angle = ((i - 1) / WALL_SEGMENTS) * (2 * math.pi)
-		local x = math.cos(angle) * PROTECTED_RADIUS
-		local z = math.sin(angle) * PROTECTED_RADIUS
-		local wp = Instance.new("Part")
-		wp.Name = "InspireRefreshWall"
-		wp.Anchored = true
-		wp.CanCollide = true
-		wp.CanTouch = false
-		wp.CanQuery = false
-		wp.CastShadow = false
-		wp.Transparency = 1
-		wp.Size = Vector3.new(segmentLength, WALL_HEIGHT, WALL_THICKNESS)
-		wp.CFrame = CFrame.new(part.Position.X + x, centerY, part.Position.Z + z) * CFrame.Angles(0, angle + math.pi / 2, 0)
-		wp.Parent = Workspace
-		group[#group + 1] = wp
-	end
-	walls[part] = group
-end
-
-local function updateWallPositions()
-	for tokenPart, group in pairs(walls) do
-		local data = activeTokens[tokenPart]
-		if not tokenPart or not tokenPart.Parent then
-			destroyWall(tokenPart)
-		elseif data and not data.teleported and not data.picked then
-			local tokenPos = tokenPart.Position
-			for i, wp in ipairs(group) do
-				if not wp or not wp.Parent then
-					destroyWall(tokenPart)
-					createWall(tokenPart)
-					break
-				end
-				local angle = ((i - 1) / WALL_SEGMENTS) * (2 * math.pi)
-				local x = math.cos(angle) * PROTECTED_RADIUS
-				local z = math.sin(angle) * PROTECTED_RADIUS
-				wp.CFrame = CFrame.new(tokenPos.X + x, tokenPos.Y, tokenPos.Z + z) * CFrame.Angles(0, angle + math.pi / 2, 0)
-			end
-		else
-			destroyWall(tokenPart)
-		end
-	end
-end
-
-local function countUsableInspires()
-	local count = 0
-	for part, data in pairs(activeTokens) do
-		if data and data.kind == "Inspire" and isTokenUsable(part, data) then
-			count += 1
-		end
-	end
-	return count
-end
-
-local function shouldWallToken(data, buffRemaining, inspireCount)
-	if data.kind == "Inspire" then
-		return buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD
-	elseif data.kind == "Token Link" then
-		return (inspireCount >= 2) or (inspireCount == 1 and buffRemaining > INSPIRE_BUFF_REFRESH_THRESHOLD)
-	end
-	return false
-end
-
-local function syncWalls(buffRemaining)
-	if not inspireEnabled then
-		destroyAllWalls()
-		return
-	end
-	local inspireCount = countUsableInspires()
-	for part, data in pairs(activeTokens) do
-		if not isTokenUsable(part, data) then
-			destroyWall(part)
-		elseif shouldWallToken(data, buffRemaining, inspireCount) then
-			if not walls[part] then createWall(part) end
-		else
-			destroyWall(part)
-		end
-	end
-	updateWallPositions()
-end
-
-local function unregisterToken(part)
-	activeTokens[part] = nil
-	destroyWall(part)
-end
-
-local function registerToken(part)
-	if activeTokens[part] then return end
-	local id = getTokenId(part)
-	if not id then return end
-	local duped, heightAbove, src = isDuped(part)
-	if duped and id == TOKEN_LINK_ID then return end
-	local lifetime = calculateTokenLifetime(id, duped)
-	if lifetime <= 0 then return end
-	local now = tick()
-	local startY = part.Position.Y
-	local okTr, tr = pcall(function() return part.Transparency end)
-	local alreadyPicked = okTr and tr >= TOKEN_PICKED_TRANSPARENCY
-	local data = {
-		part = part,
-		id = id,
-		kind = tokenKind(id),
-		startTime = now,
-		totalLifetime = lifetime,
-		expiresAt = now + lifetime,
-		duped = duped,
-		teleported = false,
-		picked = alreadyPicked,
-		retryCount = 0,
-		minY = startY,
-	}
-	activeTokens[part] = data
-
-	if inspireEnabled and not alreadyPicked then
-		if shouldWallToken(data, getInspireBuffRemaining(), countUsableInspires()) then
-			createWall(part)
-		end
-		ilog(string.format("TOKEN + %s | life=%.2fs | %s (h=%.1f via %s)", data.kind, lifetime, duped and "DUPED" or "NORMAL", heightAbove, src))
-	end
-end
-
-local function updatePickedTokens()
-	local now = tick()
-	for part, data in pairs(activeTokens) do
-		if not part or not part.Parent then
-			unregisterToken(part)
-		elseif not data.picked then
-			local curY = part.Position.Y
-			if curY < data.minY then data.minY = curY end
-			local okTr, tr = pcall(function() return part.Transparency end)
-			if okTr and tr >= TOKEN_PICKED_TRANSPARENCY then
-				data.picked = true
-				destroyWall(part)
-				ilog(string.format("TOKEN PICKED | %s | T=%.2f", data.kind, tr))
-			elseif (now - data.startTime) >= TOKEN_PICKED_GRACE then
-				local rise = curY - data.minY
-				if rise >= TOKEN_PICKED_RISE_THRESHOLD then
-					data.picked = true
-					destroyWall(part)
-					ilog(string.format("TOKEN PICKED | %s | rise=+%.2f", data.kind, rise))
-				end
-			end
-		end
-	end
-end
-
-local function registerShower(part)
-	if not SHOWER_ENABLED or showerByPart[part] then return end
-	if not isShowerDisk(part) then return end
-	local root = getRoot()
-	local dist = root and (part.Position - root.Position).Magnitude or 0
-	if root and dist > SHOWER_MAX_DIST then return end
-	local now = tick()
-	nextShowerSeq += 1
-	local entry = {
-		part = part,
-		seq = nextShowerSeq,
-		spawnTime = now,
-		expiresAt = now + SHOWER_MAX_AGE,
-		teleported = false,
-	}
-	showerByPart[part] = entry
-	showerQueue[#showerQueue + 1] = entry
-	ilog(string.format("SHOWER + #%d | dist=%.1f | queue=%d | sx=%.1f", entry.seq, dist, #showerQueue, part.Size.X))
-end
-
-local function unregisterShower(part)
-	local entry = showerByPart[part]
-	if not entry then return end
-	showerByPart[part] = nil
-	for i = #showerQueue, 1, -1 do
-		if showerQueue[i] == entry then
-			table.remove(showerQueue, i)
-			break
-		end
-	end
-end
-
-local function cleanupExpiredTokens()
-	local now = tick()
-	for part, data in pairs(activeTokens) do
-		if not part or not part.Parent or now >= data.expiresAt then
-			unregisterToken(part)
-		end
-	end
-end
-
-local function cleanupExpiredShowers()
-	local now = tick()
-	for i = #showerQueue, 1, -1 do
-		local entry = showerQueue[i]
-		if not entry or not entry.part or not entry.part.Parent or entry.teleported or now >= entry.expiresAt then
-			if entry and entry.part and showerByPart[entry.part] == entry then
-				showerByPart[entry.part] = nil
-			end
-			table.remove(showerQueue, i)
-		end
-	end
-end
-
-local function getOldestShower()
-	local root = getRoot()
-	local best = nil
-	for i = 1, #showerQueue do
-		local entry = showerQueue[i]
-		if entry and not entry.teleported and entry.part and entry.part.Parent then
-			if not root or (entry.part.Position - root.Position).Magnitude <= SHOWER_MAX_DIST then
-				if not best or entry.seq < best.seq then
-					best = entry
-				end
-			end
-		end
-	end
-	return best
-end
-
-local function getLowestLifetimeToken(kind)
-	local best, bestRemaining = nil, math.huge
-	for part, data in pairs(activeTokens) do
-		if data and data.kind == kind and isTokenUsable(part, data) then
-			local rem = getTokenRemaining(data)
-			if rem < bestRemaining then best = data; bestRemaining = rem end
-		end
-	end
-	return best
-end
-
-local function getMostExpiringInspire(excludePart)
-	local best, bestRemaining = nil, math.huge
-	for part, data in pairs(activeTokens) do
-		if data and data.kind == "Inspire" and isTokenUsable(part, data) and part ~= excludePart then
-			local rem = getTokenRemaining(data)
-			if rem < bestRemaining then best = data; bestRemaining = rem end
-		end
-	end
-	return best
-end
-
-local function teleportToToken(data, reason)
-	if inspireBusy or petalBusy then return false end
-	if not data or not data.part or not data.part.Parent or data.picked then return false end
-	local now = tick()
-	if TELEPORT_COOLDOWN > 0 and (now - lastInspireTP) < TELEPORT_COOLDOWN then return false end
-	local root = getRoot()
-	if not root then return false end
-
-	inspireBusy = true
-	data.teleported = true
-	destroyWall(data.part)
-
-	local lockPos = getTargetPos(data.part.Position, data.part)
-
-	if data.duped and data.kind == "Inspire" then
-		pcall(function() root.CFrame = CFrame.new(lockPos.X, root.Position.Y, lockPos.Z) * root.CFrame.Rotation end)
-		freezeCharacter(lockPos, "DUPED_INSPIRE", true)
-		holdMode = "DUPED_INSPIRE"
-		holdPart = data.part
-		holdData = data
-		holdReason = tostring(reason)
-		holdStartedAt = now
-		holdUntil = now + DUPED_INSPIRE_HOLD
-		ilog(string.format("TP -> %s DUPED | reason=%s | ANCHOR %.1fs | XZ=(%.1f,%.1f)",
-			data.kind, holdReason, DUPED_INSPIRE_HOLD, lockPos.X, lockPos.Z))
-	else
-		pcall(function() root.CFrame = CFrame.new(lockPos.X, root.Position.Y, lockPos.Z) * root.CFrame.Rotation end)
-		freezeCharacter(lockPos, "NORMAL_TOKEN", true)
-		holdMode = "NORMAL_TOKEN"
-		holdPart = data.part
-		holdData = data
-		holdReason = tostring(reason)
-		holdStartedAt = now
-		holdUntil = now + NORMAL_INSPIRE_HOLD
-		ilog(string.format("TP -> %s NORMAL (try %d/%d) | reason=%s | ANCHOR %.2fs",
-			data.kind, data.retryCount + 1, NORMAL_INSPIRE_MAX_RETRIES + 1, holdReason, NORMAL_INSPIRE_HOLD))
-	end
-
-	lastInspireTP = now
-	return true
-end
-
-local function teleportToShower(entry, reason, buffRemaining)
-	if inspireBusy or petalBusy then return false end
-	if not entry or not entry.part or not entry.part.Parent then return false end
-	local now = tick()
-	if TELEPORT_COOLDOWN > 0 and (now - lastInspireTP) < TELEPORT_COOLDOWN then return false end
-	local root, hum = getHRP()
-	if not root then return false end
-
-	inspireBusy = true
-	entry.teleported = true
-
-	local targetPos = getTargetPos(entry.part.Position, entry.part)
-	local age = now - entry.spawnTime
-
-	pcall(function() root.CFrame = CFrame.new(targetPos.X, root.Position.Y, targetPos.Z) * root.CFrame.Rotation end)
-	local vel = root.AssemblyLinearVelocity
-	root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
-	root.AssemblyAngularVelocity = Vector3.zero
-	if hum then
-		hum:MoveTo(Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
-	end
-
-	holdMode = "SHOWER"
-	holdPart = entry.part
-	holdData = nil
-	holdReason = tostring(reason)
-	holdShowerSeq = entry.seq
-	holdStartedAt = now
-	holdUntil = now + SHOWER_MAX_HOLD
-	showerApplySeq = inspireApplyCount
-	lastInspireTP = now
-
-	ilog(string.format("TP -> SHOWER #%d | reason=%s | age=%.2fs | XZ=(%.1f,%.1f) | buff=%.2fs",
-		entry.seq, holdReason, age, targetPos.X, targetPos.Z, buffRemaining))
-	return true
-end
-
-local function makeInspireDecision()
-	cleanupExpiredTokens()
-	cleanupExpiredShowers()
-
-	local now = tick()
-	local buffRemaining = getInspireBuffRemaining()
-	local oldestShower = SHOWER_ENABLED and getOldestShower() or nil
-	local inspireCount = countUsableInspires()
-	local bestInspire = getMostExpiringInspire(nil)
-	local bestInspireRem = bestInspire and getTokenRemaining(bestInspire) or 0
-
-	if holdMode then
-		if holdMode == "SHOWER" then
-			local diskGone = (not holdPart or not holdPart.Parent or not holdPart:IsDescendantOf(Workspace))
-			local timedOut = now >= holdUntil
-			local gotBuff = inspireApplyCount > showerApplySeq
-			if diskGone or timedOut then
-				local seq = holdShowerSeq
-				local held = now - holdStartedAt
-				clearInspireHold()
-				ilog(string.format("SHOWER#%d RELEASE | diskGone=%s gotBuff=%s timeout=%s held=%.2fs",
-					seq, tostring(diskGone), tostring(gotBuff), tostring(timedOut), held))
-			else
-				local r, h = getHRP()
-				if r and h and holdPart and holdPart.Parent then
-					local flatDist = (Vector3.new(holdPart.Position.X - r.Position.X, 0, holdPart.Position.Z - r.Position.Z)).Magnitude
-					if flatDist > 2.5 then
-						h:MoveTo(Vector3.new(holdPart.Position.X, r.Position.Y, holdPart.Position.Z))
-					end
-				end
-				return nil, nil, "HOLD_SHOWER#" .. tostring(holdShowerSeq)
-			end
-		elseif holdMode == "NORMAL_TOKEN" then
-			local goneOrPicked = (not holdPart or not holdPart.Parent or (holdData and holdData.picked))
-			if goneOrPicked then
-				clearInspireHold()
-			elseif now >= holdUntil then
-				local retryTarget = holdData
-				local retryReason = holdReason
-				clearInspireHold()
-				if retryTarget and retryTarget.part and retryTarget.part.Parent and not retryTarget.picked
-					and retryTarget.retryCount < NORMAL_INSPIRE_MAX_RETRIES then
-					retryTarget.retryCount += 1
-					retryTarget.teleported = false
-					ilog(string.format("RETRY %s NORMAL -> try %d/%d (still alive)",
-						retryTarget.kind, retryTarget.retryCount + 1, NORMAL_INSPIRE_MAX_RETRIES + 1))
-					return "token", retryTarget, retryReason .. "_RETRY"
-				end
-			else
-				return nil, nil, "HOLD_NORMAL_TOKEN"
-			end
-		elseif holdMode == "DUPED_INSPIRE" then
-			local goneOrPicked = (not holdPart or not holdPart.Parent or (holdData and holdData.picked))
-			if goneOrPicked then
-				clearInspireHold()
-			elseif oldestShower and holdData and not holdData.picked then
-				local dupedLife = getTokenRemaining(holdData)
-				local showerAge = now - oldestShower.spawnTime
-				local canInterrupt = dupedLife > DUPED_INTERRUPT_MIN_TOKEN_LIFE
-					and (buffRemaining >= DUPED_INTERRUPT_MIN_BUFF or buffRemaining <= 0)
-					and (showerAge >= SHOWER_ARRIVE_AT or (buffRemaining > 0 and buffRemaining <= SHOWER_EMERGENCY_BUFF_REM))
-
-				if canInterrupt then
-					holdData.teleported = false
-					clearInspireHold()
-					ilog(string.format("INTERRUPT DUPED (life=%.1fs) -> SHOWER #%d (age=%.2fs, buff=%.2fs)",
-						dupedLife, oldestShower.seq, showerAge, buffRemaining))
-					return "shower", oldestShower, "INTERRUPT_DUPED_FOR_SHOWER"
-				end
-			end
-
-			if holdMode == "DUPED_INSPIRE" then
-				if now < holdUntil then
-					return nil, nil, "HOLD_DUPED_INSPIRE"
-				end
-				clearInspireHold()
-			end
-		end
-	end
-
-	-- 1) Нет баффа Inspire
-	if buffRemaining <= 0 then
-		if bestInspire and bestInspireRem <= INSPIRE_TOKEN_URGENT_THRESHOLD then
-			return "token", bestInspire, "NO_BUFF_URGENT_INSPIRE_<=0.5S"
-		end
-		if oldestShower then
-			if (now - oldestShower.spawnTime) >= SHOWER_ARRIVE_AT then
-				return "shower", oldestShower, "SHOWER_NO_BUFF_ARRIVE"
-			end
-			return nil, nil, string.format("WAIT_SHOWER_NO_BUFF_#%d_%.1f/%.2f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, SHOWER_ARRIVE_AT)
-		end
-		return nil, nil, "NO_ACTIVE_INSPIRE_BUFF"
-	end
-
-	-- 2) Самый старый диск дошёл до SHOWER_ARRIVE_AT
-	if oldestShower and (now - oldestShower.spawnTime) >= SHOWER_ARRIVE_AT then
-		return "shower", oldestShower, "SHOWER_FIFO_ARRIVE"
-	end
-
-	-- 3) Бафф <= 0.6с: если Inspire нет ИЛИ он живёт > 2.0с — берём диск раньше
-	local preferDiskOverInspire = (oldestShower ~= nil) and (not bestInspire or bestInspireRem > SHOWER_VS_INSPIRE_THRESHOLD)
-	if preferDiskOverInspire and buffRemaining <= SHOWER_EMERGENCY_BUFF_REM then
-		return "shower", oldestShower, "SHOWER_EMERGENCY_BEFORE_INSPIRE"
-	end
-
-	-- 4) Есть диск и Inspire живёт > 2.0с — ждём диск
-	if preferDiskOverInspire then
-		return nil, nil, string.format("WAIT_SHOWER_PREFER_DISK_#%d_%.1f/%.2f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, SHOWER_ARRIVE_AT)
-	end
-
-	-- 5) Для DUPED Inspire — стартуем на 1.6с (обычный Inspire НЕ сжигается раньше 0.5с!)
-	if buffRemaining <= DUPED_BUFF_REFRESH_THRESHOLD and bestInspire and bestInspire.duped then
-		return "token", bestInspire, "BUFF_<=1.6_DUPED_INSPIRE"
-	end
-
-	-- 6) Окончание баффа (<= 0.5с): Token Link ТОЛЬКО если ровно 1 Inspire
-	if buffRemaining <= INSPIRE_BUFF_REFRESH_THRESHOLD then
-		if inspireCount == 1 then
-			local link = getLowestLifetimeToken("Token Link")
-			if link then
-				return "token", link, "BUFF_<=0.5_TOKEN_LINK_EXACTLY_1_INSPIRE"
-			end
-		end
-		if bestInspire then
-			return "token", bestInspire, "BUFF_<=0.5_INSPIRE"
-		end
-		if oldestShower then
-			return "shower", oldestShower, "BUFF_<=0.5_FALLBACK_SHOWER"
-		end
-		return nil, nil, "BUFF_<=0.5_NO_TOKEN"
-	end
-
-	return nil, nil, oldestShower
-		and string.format("WAIT_SHOWER_#%d_%.1f/%.2f", oldestShower.seq, math.floor((now - oldestShower.spawnTime) * 10) / 10, SHOWER_ARRIVE_AT)
-		or "INSPIRE_BUFF_ACTIVE_WAIT"
-end
-
--- ============================================================================
--- МОДУЛЬ 2: PETAL TP v10.5 (Event Scanner + Live Petal Pos + Early Return)
--- ============================================================================
-
+-- ===============================
+-- BEE ZONE CHECK
+-- ===============================
 local function areAllBeesInZone()
 	local beesFolder = Workspace:FindFirstChild("Bees")
 	if not beesFolder then return false end
@@ -1115,6 +253,38 @@ table.insert(threads, task.spawn(function()
 	end
 end))
 
+-- ===============================
+-- CORE FUNCTIONS
+-- ===============================
+local function getHRP()
+	local c = LP.Character
+	if not c then return nil, nil end
+	return c:FindFirstChild("HumanoidRootPart"), c:FindFirstChildOfClass("Humanoid")
+end
+
+local function isCollected(part)
+	if not part or not part.Parent then return true end
+	local ok, tr = pcall(function() return part.Transparency end)
+	return ok and tr >= 0.65
+end
+
+local function getTextureId(tex)
+	if type(tex) ~= "string" then return nil end
+	local id = string.match(tex, "id=(%d+)") or string.match(tex, "rbxassetid://(%d+)") or string.match(tex, "(%d+)")
+	return id and tonumber(id) or nil
+end
+
+local function isInspireToken(obj)
+	if not obj or not obj:IsA("BasePart") then
+		return false
+	end
+	local front = obj:FindFirstChild("FrontDecal")
+	if front and front:IsA("Decal") then
+		return getTextureId(front.Texture) == INSPIRE_TOKEN_ID
+	end
+	return false
+end
+
 local function getZoneForPos(pos)
 	local y, x, z = pos.Y, pos.X, pos.Z
 	for _, zone in ipairs(HEIGHT_ZONES) do
@@ -1131,7 +301,7 @@ local function getZoneForPos(pos)
 	return nil
 end
 
-local function isInPetalZone(pos)
+local function isInZone(pos)
 	return getZoneForPos(pos) ~= nil
 end
 
@@ -1147,7 +317,7 @@ local function getTPHeight(pos)
 	return pos.Y + 3
 end
 
-local function getPetalColorName(color)
+local function getColorName(color)
 	for name, col in pairs(PETAL_COLORS) do
 		if math.abs(col.R - color.R) < 0.02
 			and math.abs(col.G - color.G) < 0.02
@@ -1158,30 +328,120 @@ local function getPetalColorName(color)
 	return nil
 end
 
-local function tpCollectPetal(petal, colorName)
-	-- Общий мьютекс: не перебиваем активный hold Inspire/Star Shower!
-	if petalBusy or inspireBusy or holdMode ~= nil then return end
-	if not petal or not petal.Parent then return end
-	local hrp, hum = getHRP()
-	if not hrp or not hum then return end
+-- ===============================
+-- EVENT-DRIVEN TRACKERS
+-- ===============================
+local function trackParticle(obj)
+	if not obj then return end
+	if obj.Name == "PetalPart" and obj:IsA("BasePart") then
+		trackedPetals[obj] = true
+	elseif obj.Name == "WarningDisk" and obj:IsA("BasePart") then
+		if obj.Size.X < SHOWER_MAX_SIZE_X then
+			trackedShowers[obj] = true
+		end
+	end
+end
 
-	petalBusy = true
-	local cam = Workspace.CurrentCamera
+local function untrackParticle(obj)
+	trackedPetals[obj] = nil
+	trackedShowers[obj] = nil
+end
+
+local function hookParticlesFolder(folder)
+	if not folder then return end
+	for _, obj in ipairs(folder:GetChildren()) do
+		trackParticle(obj)
+	end
+	table.insert(conns, folder.ChildAdded:Connect(trackParticle))
+	table.insert(conns, folder.ChildRemoved:Connect(untrackParticle))
+end
+
+local particlesFolder = Workspace:FindFirstChild("Particles")
+if particlesFolder then
+	hookParticlesFolder(particlesFolder)
+else
+	table.insert(conns, Workspace.ChildAdded:Connect(function(ch)
+		if ch.Name == "Particles" and not particlesFolder then
+			particlesFolder = ch
+			hookParticlesFolder(ch)
+		end
+	end))
+end
+
+-- Как в Atlas: слушаем Workspace.Camera.DupedTokens
+local function registerDupedToken(obj)
+	if not obj or not obj:IsA("BasePart") then return end
+	if isInspireToken(obj) then
+		if not trackedInspires[obj] then
+			trackedInspires[obj] = { spawnedAt = os.clock(), retries = 0, nextTry = 0 }
+		end
+		return
+	end
+	local c
+	c = obj.ChildAdded:Connect(function(ch)
+		if ch.Name == "FrontDecal" and ch:IsA("Decal") then
+			if isInspireToken(obj) and not trackedInspires[obj] then
+				if c then c:Disconnect() end
+				trackedInspires[obj] = { spawnedAt = os.clock(), retries = 0, nextTry = 0 }
+			end
+		end
+	end)
+	task.delay(1.5, function()
+		if c and c.Connected then c:Disconnect() end
+	end)
+end
+
+local dupedFolder = nil
+local function hookDupedFolder(folder)
+	if not folder or folder == dupedFolder then return end
+	dupedFolder = folder
+	for _, obj in ipairs(folder:GetChildren()) do
+		registerDupedToken(obj)
+	end
+	table.insert(conns, folder.ChildAdded:Connect(registerDupedToken))
+	table.insert(conns, folder.ChildRemoved:Connect(function(obj)
+		trackedInspires[obj] = nil
+	end))
+end
+
+local cam = Workspace.CurrentCamera
+if cam then
+	local df = cam:FindFirstChild("DupedTokens")
+	if df then
+		hookDupedFolder(df)
+	else
+		table.insert(conns, cam.ChildAdded:Connect(function(ch)
+			if ch.Name == "DupedTokens" then
+				hookDupedFolder(ch)
+			end
+		end))
+	end
+end
+
+-- ===============================
+-- ОБЩИЙ TP HELPER (фикс камеры + мгновенный возврат)
+-- ===============================
+local function tpHoldAndReturn(targetPart, targetPosFn, maxWait, stopCondFn, useTouchInterest)
+	if busy then return false, 0 end
+	if not targetPart or not targetPart.Parent then return false, 0 end
+	local hrp, hum = getHRP()
+	if not hrp or not hum then return false, 0 end
+
+	busy = true
+	local curCam = Workspace.CurrentCamera
 	local savedCF = hrp.CFrame
-	local camCF = cam and cam.CFrame or nil
-	local camType = cam and cam.CameraType or Enum.CameraType.Custom
+	local camCF = curCam and curCam.CFrame or nil
+	local camType = curCam and curCam.CameraType or Enum.CameraType.Custom
 
 	local hbConn, psConn
 	local camBound = false
-	local startSeq = petalBuffApplySeq[colorName] or 0
 	local t0 = tick()
 	local heldTime = 0
-	local tpY = getTPHeight(petal.Position)
 
 	local ok, err = pcall(function()
-		if cam and camCF then
-			cam.CameraType = Enum.CameraType.Scriptable
-			cam.CFrame = camCF
+		if curCam and camCF then
+			curCam.CameraType = Enum.CameraType.Scriptable
+			curCam.CFrame = camCF
 			RunService:BindToRenderStep(CAM_BIND_NAME, 0, function()
 				local c = Workspace.CurrentCamera
 				if c then c.CFrame = camCF end
@@ -1189,15 +449,18 @@ local function tpCollectPetal(petal, colorName)
 			camBound = true
 		end
 
-		if hum then hum.AutoRotate = false end
+		hum.AutoRotate = false
 
-		-- Обновляем живую позицию летящего PetalPart каждый кадр Heartbeat
 		hbConn = RunService.Heartbeat:Connect(function()
-			if hrp and hrp.Parent and petal and petal.Parent then
-				local p = petal.Position
-				hrp.CFrame = CFrame.new(p.X, tpY, p.Z)
+			if hrp and hrp.Parent and targetPart and targetPart.Parent then
+				local pos = targetPosFn(targetPart)
+				hrp.CFrame = CFrame.new(pos)
 				hrp.AssemblyLinearVelocity = Vector3.zero
 				hrp.AssemblyAngularVelocity = Vector3.zero
+				if useTouchInterest and typeof(firetouchinterest) == "function" then
+					pcall(firetouchinterest, hrp, targetPart, 0)
+					pcall(firetouchinterest, hrp, targetPart, 1)
+				end
 			end
 		end)
 
@@ -1209,8 +472,8 @@ local function tpCollectPetal(petal, colorName)
 			end
 		end)
 
-		while (tick() - t0) < PETAL_WAIT do
-			if not petal.Parent or (petalBuffApplySeq[colorName] or 0) > startSeq or not hrp.Parent then
+		while (tick() - t0) < maxWait do
+			if not targetPart.Parent or not hrp.Parent or (stopCondFn and stopCondFn()) then
 				break
 			end
 			RunService.Heartbeat:Wait()
@@ -1230,47 +493,108 @@ local function tpCollectPetal(petal, colorName)
 		hrp.AssemblyAngularVelocity = Vector3.zero
 	end
 
-	local curCam = Workspace.CurrentCamera
-	if curCam then curCam.CameraType = camType end
+	local cNow = Workspace.CurrentCamera
+	if cNow then
+		cNow.CameraType = camType
+	end
 	if hum and hum.Parent then
 		hum.AutoRotate = true
 		hum:ChangeState(Enum.HumanoidStateType.Running)
 	end
 
-	lastPetalTPTime = tick()
+	if not ok and DEBUG_LOGS then
+		warn("[Petal] tpHoldAndReturn error:", err)
+	end
+
+	busy = false
+	return ok, heldTime
+end
+
+-- ===============================
+-- TP COLLECT (PETALS / DUPED INSPIRE / SHOWER)
+-- ===============================
+local function tpCollectPetal(petal, colorName)
+	local startSeq = buffApplySeq[colorName] or 0
+	local tpY = getTPHeight(petal.Position)
+
+	local _, heldTime = tpHoldAndReturn(
+		petal,
+		function(p) return Vector3.new(p.Position.X, tpY, p.Position.Z) end,
+		PETAL_WAIT,
+		function() return (buffApplySeq[colorName] or 0) > startSeq end,
+		false
+	)
+
+	lastTPTime = tick()
 	if petal and petal.Parent then
 		lastZoneInterval = getZoneInterval(petal.Position)
 	end
 
-	if not ok and PETAL_DEBUG then
-		warn("[Petal] tpCollect error:", err)
-	end
-
-	if PETAL_LOGS then
+	if LOGS then
 		local fb = hasFestiveBlessing and " [FB]" or ""
 		local zi = lastZoneInterval ~= TP_INTERVAL and (" [zone=" .. lastZoneInterval .. "s]") or ""
-		local zn = petal and getZoneForPos(petal.Position) or nil
-		local fieldName = zn and zn.name and (" [" .. zn.name .. "]") or ""
-		print(string.format("[Petal] %s%s%s%s wait=%.3fs Y=%.0f buffs=%d/%d",
-			colorName, fieldName, fb, zi, heldTime, tpY, countActivePetalBuffs(), BUFF_CAP))
+		print(string.format("[Petal] %s [Pepper]%s%s wait=%.3fs Y=%.0f buffs=%d/%d",
+			colorName, fb, zi, heldTime, tpY, countActiveBuffs(), BUFF_CAP))
 	end
-
-	petalBusy = false
 end
 
+local function tpCollectInspire(tokenPart)
+	-- Как в Atlas: встаём НА УРОВЕНЬ ПОЛЯ (token.Position - Vector3.new(0, 10, 0))
+	local _, heldTime = tpHoldAndReturn(
+		tokenPart,
+		function(p) return p.Position - Vector3.new(0, DUPED_DROP_Y, 0) end,
+		EXTRA_WAIT,
+		function() return not tokenPart.Parent or isCollected(tokenPart) end,
+		true
+	)
+
+	lastExtraTPTime = tick()
+	local meta = trackedInspires[tokenPart]
+	if meta then
+		meta.retries += 1
+		meta.nextTry = lastExtraTPTime + 0.6
+	end
+
+	if LOGS then
+		print(string.format("[DupedInspire] gone=%s wait=%.3fs Y=%.1f",
+			tostring(not tokenPart.Parent or isCollected(tokenPart)), heldTime,
+			tokenPart.Parent and (tokenPart.Position.Y - DUPED_DROP_Y) or -1))
+	end
+end
+
+local function tpCollectShower(diskPart)
+	local _, heldTime = tpHoldAndReturn(
+		diskPart,
+		function(p) return p.Position + Vector3.new(0, SHOWER_Y_OFFSET, 0) end,
+		EXTRA_WAIT,
+		function() return not diskPart.Parent or isCollected(diskPart) end,
+		true
+	)
+
+	lastExtraTPTime = tick()
+	if LOGS then
+		print(string.format("[Shower] gone=%s wait=%.3fs Y=%.1f",
+			tostring(not diskPart.Parent or isCollected(diskPart)), heldTime,
+			diskPart.Parent and diskPart.Position.Y or -1))
+	end
+end
+
+-- ===============================
+-- ВЫБОР ЦЕЛЕЙ
+-- ===============================
 local function selectPetalTarget(onlyRedUrgent)
 	local hrp = getHRP()
 	if not hrp then return nil end
 
-	local activeCount = countActivePetalBuffs()
+	local activeCount = countActiveBuffs()
 	local overCap = activeCount >= BUFF_CAP
 
 	local byColor = {}
 	for obj in pairs(trackedPetals) do
 		if not obj or not obj.Parent then
 			trackedPetals[obj] = nil
-		elseif isInPetalZone(obj.Position) then
-			local name = getPetalColorName(obj.Color)
+		elseif isInZone(obj.Position) then
+			local name = getColorName(obj.Color)
 			if name and COLOR_PRIORITY[name] then
 				local dist = (obj.Position - hrp.Position).Magnitude
 				if not byColor[name] or dist < byColor[name].dist then
@@ -1280,41 +604,35 @@ local function selectPetalTarget(onlyRedUrgent)
 		end
 	end
 
-	local redRem = getPetalBuffRemaining("Red Petal")
+	local redRem = getBuffRemaining("Red Petal")
 	if redRem > 0 and redRem < RED_URGENT and byColor["Red Petal"] then
-		if PETAL_DEBUG then
-			print("[D] !!! RED URGENT rem=" .. string.format("%.1f", redRem) .. "s !!!")
-		end
-		return byColor["Red Petal"].part, "Red Petal"
+		return byColor["Red Petal"].part, "Red Petal", true
 	end
-
 	if onlyRedUrgent then return nil end
 
 	if overCap then
 		local vipCandidates = {}
 		for colorName, data in pairs(byColor) do
 			if VIP_PETALS[colorName] then
-				local rem = getPetalBuffRemaining(colorName)
+				local rem = getBuffRemaining(colorName)
 				if rem == 0 or rem < REFRESH_THRESHOLD then
 					vipCandidates[#vipCandidates + 1] = data
 				end
 			end
 		end
-		if #vipCandidates > 0 then
-			table.sort(vipCandidates, function(a, b)
-				local pa = COLOR_PRIORITY[a.name] or 999
-				local pb = COLOR_PRIORITY[b.name] or 999
-				if pa ~= pb then return pa < pb end
-				return a.dist < b.dist
-			end)
-			return vipCandidates[1].part, vipCandidates[1].name
-		end
-		return nil
+		if #vipCandidates == 0 then return nil end
+		table.sort(vipCandidates, function(a, b)
+			local pa = COLOR_PRIORITY[a.name] or 999
+			local pb = COLOR_PRIORITY[b.name] or 999
+			if pa ~= pb then return pa < pb end
+			return a.dist < b.dist
+		end)
+		return vipCandidates[1].part, vipCandidates[1].name, false
 	end
 
 	local newCandidates, refreshCandidates = {}, {}
 	for colorName, data in pairs(byColor) do
-		local rem = getPetalBuffRemaining(colorName)
+		local rem = getBuffRemaining(colorName)
 		if rem == 0 then
 			newCandidates[#newCandidates + 1] = data
 		elseif rem < REFRESH_THRESHOLD then
@@ -1332,199 +650,140 @@ local function selectPetalTarget(onlyRedUrgent)
 		return a.dist < b.dist
 	end)
 
-	return candidates[1].part, candidates[1].name
+	return candidates[1].part, candidates[1].name, false
 end
 
--- ============================================================================
--- ЕДИНЫЙ ПОДПИСЧИК WORKSPACE (Tokens + Showers + Petals)
--- ============================================================================
+local function selectExtraTarget()
+	local hrp = getHRP()
+	if not hrp then return nil, nil end
+	local nowTick = tick()
+	local nowClock = os.clock()
 
-local function inspectAddedObject(obj)
-	if not obj then return end
-	if obj.Name == "PetalPart" and obj:IsA("BasePart") then
-		trackedPetals[obj] = true
-		return
-	end
-	if isShowerDisk(obj) then
-		registerShower(obj)
-		return
-	end
-	if obj:IsA("BasePart") and obj.Name == "C" then
-		registerToken(obj)
-		return
-	end
-	if obj:IsA("Decal") and obj.Name == "FrontDecal" then
-		local parent = obj.Parent
-		if parent and parent:IsA("BasePart") and parent.Name == "C" then
-			registerToken(parent)
-		end
-		return
-	end
-	local parent = obj.Parent
-	if parent and parent:IsA("BasePart") and parent.Name == "C" then
-		registerToken(parent)
-	end
-end
-
-table.insert(conns, Workspace.DescendantAdded:Connect(inspectAddedObject))
-table.insert(conns, Workspace.DescendantRemoving:Connect(function(obj)
-	if trackedPetals[obj] then trackedPetals[obj] = nil end
-	if activeTokens[obj] then unregisterToken(obj) end
-	if showerByPart[obj] then unregisterShower(obj) end
-	if obj:IsA("Decal") and obj.Name == "FrontDecal" then
-		local parent = obj.Parent
-		if parent and activeTokens[parent] then unregisterToken(parent) end
-	end
-end))
-
-for _, obj in ipairs(Workspace:GetDescendants()) do
-	if obj.Name == "PetalPart" and obj:IsA("BasePart") then
-		trackedPetals[obj] = true
-	elseif isShowerDisk(obj) then
-		registerShower(obj)
-	elseif obj:IsA("BasePart") and obj.Name == "C" then
-		registerToken(obj)
-	end
-end
-
--- ============================================================================
--- ГЛАВНЫЕ ЦИКЛЫ (Heartbeat для Inspire/Shower + цикл для Petal TP)
--- ============================================================================
-
-local function isRedPetalCritical()
-	if not petalEnabled or not beesInZone then return false end
-	local redRem = getPetalBuffRemaining("Red Petal")
-	if redRem <= 0 or redRem >= RED_PETAL_OVER_INSPIRE then return false end
-	if (tick() - lastPetalTPTime) < RED_URGENT_COOLDOWN then return false end
-	for obj in pairs(trackedPetals) do
-		if obj and obj.Parent and isInPetalZone(obj.Position) then
-			if getPetalColorName(obj.Color) == "Red Petal" then
-				return true
+	-- 1) Приоритет: Duped Inspire (из Camera.DupedTokens)
+	if COLLECT_DUPED_INSP then
+		local best, bestDist = nil, math.huge
+		for part, meta in pairs(trackedInspires) do
+			if not part or not part.Parent or isCollected(part) then
+				trackedInspires[part] = nil
+			elseif (nowClock - meta.spawnedAt) >= DUPED_MIN_AGE and meta.retries < 3 and nowTick >= meta.nextTry then
+				local fieldPos = part.Position - Vector3.new(0, DUPED_DROP_Y, 0)
+				local d = (fieldPos - hrp.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					best = part
+				end
 			end
 		end
-	end
-	return false
-end
-
-table.insert(conns, RunService.Heartbeat:Connect(function()
-	updatePickedTokens()
-
-	if not inspireEnabled then return end
-
-	local buffRemaining = getInspireBuffRemaining()
-	syncWalls(buffRemaining)
-
-	if petalBusy then return end
-
-	-- Приоритет Red Petal < 2.0с над Inspire / Star Shower:
-	-- уступаем дорогу и при необходимости прерываем DUPED_INSPIRE (с возвратом к нему потом)
-	if isRedPetalCritical() then
-		if holdMode == "DUPED_INSPIRE" and holdData and not holdData.picked then
-			holdData.teleported = false
-			clearInspireHold()
-			ilog("YIELD DUPED_INSPIRE -> RED PETAL < " .. tostring(RED_PETAL_OVER_INSPIRE) .. "s")
-		elseif holdMode ~= nil then
-			clearInspireHold()
-			ilog("YIELD " .. tostring(holdMode) .. " -> RED PETAL < " .. tostring(RED_PETAL_OVER_INSPIRE) .. "s")
-		end
-		return
+		if best then return best, "inspire" end
 	end
 
-	local kind, target, reason = makeInspireDecision()
-	if target then
-		if reason ~= lastDecision then
-			lastDecision = reason
-			if kind == "shower" then
-				ilog(string.format("DECISION -> %s | shower=#%d | age=%.2fs | buff=%.2fs",
-					tostring(reason), target.seq, tick() - target.spawnTime, buffRemaining))
+	-- 2) Star Shower (WarningDisk с Size.X < 10)
+	if COLLECT_SHOWER then
+		local best, bestDist = nil, math.huge
+		for part in pairs(trackedShowers) do
+			if not part or not part.Parent or isCollected(part) or part.Size.X >= SHOWER_MAX_SIZE_X then
+				trackedShowers[part] = nil
 			else
-				ilog(string.format("DECISION -> %s | target=%s | token=%.2fs | buff=%.2fs",
-					tostring(reason), target.kind, getTokenRemaining(target), buffRemaining))
+				local d = (part.Position - hrp.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					best = part
+				end
 			end
 		end
-		if kind == "shower" then
-			teleportToShower(target, reason, buffRemaining)
-		else
-			teleportToToken(target, reason)
-		end
-	elseif reason ~= lastDecision then
-		lastDecision = reason
-		ilog(string.format("DECISION -> %s | buff=%.2fs | showers=%d", tostring(reason), buffRemaining, #showerQueue))
+		if best then return best, "shower" end
 	end
-end))
 
+	return nil, nil
+end
+
+-- ===============================
+-- MAIN LOOP
+-- ===============================
 table.insert(threads, task.spawn(function()
 	while true do
-		if petalEnabled and not petalBusy and not inspireBusy and holdMode == nil then
-			if not beesInZone then
-				if PETAL_DEBUG and tick() % 2 < 0.2 then
-					print("[D] Waiting for bees to enter zone...")
+		if not busy then
+			local now = tick()
+			local didAction = false
+
+			-- 1) Срочный Red Petal (только Pepper)
+			if petalEnabled and beesInZone then
+				local elapsed = now - lastTPTime
+				if elapsed >= RED_URGENT_COOLDOWN then
+					local redPart, redName = selectPetalTarget(true)
+					if redPart then
+						tpCollectPetal(redPart, redName)
+						didAction = true
+					end
 				end
-			else
-				local elapsed = tick() - lastPetalTPTime
+			end
+
+			-- 2) Star Shower / Duped Inspire (отдельный бинд, без задержки)
+			if not didAction and extraEnabled and (not EXTRA_REQUIRE_BEES or beesInZone) then
+				if (now - lastExtraTPTime) >= EXTRA_COOLDOWN then
+					local target, kind = selectExtraTarget()
+					if target then
+						if kind == "inspire" then
+							tpCollectInspire(target)
+						elseif kind == "shower" then
+							tpCollectShower(target)
+						end
+						didAction = true
+					end
+				end
+			end
+
+			-- 3) Обычные петалы (только Pepper)
+			if not didAction and petalEnabled and beesInZone then
+				local elapsed = tick() - lastTPTime
 				if elapsed >= lastZoneInterval then
 					local petal, colorName = selectPetalTarget(false)
-					if petal then tpCollectPetal(petal, colorName) end
-				elseif elapsed >= RED_URGENT_COOLDOWN then
-					local petal, colorName = selectPetalTarget(true)
-					if petal then tpCollectPetal(petal, colorName) end
+					if petal then
+						tpCollectPetal(petal, colorName)
+					end
 				end
 			end
 		end
-		task.wait(0.05)
+		task.wait(0.08)
 	end
 end))
 
--- ============================================================================
--- БИНДЫ, РЕСПАВН И API
--- ============================================================================
-
-local function setInspireEnabled(state)
-	inspireEnabled = state == true
-	if not inspireEnabled then
-		clearInspireHold()
-		destroyAllWalls()
-		lastDecision = "PAUSED"
-		ilog("PAUSED")
-	else
-		lastDecision = ""
-		syncWalls(getInspireBuffRemaining())
-		ilog("ENABLED")
-	end
-	return inspireEnabled
-end
-
+-- ===============================
+-- TOGGLES & RESPAWN
+-- ===============================
 table.insert(conns, UserInputService.InputBegan:Connect(function(input, gp)
 	if gp then return end
-	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 	if input.KeyCode == PETAL_TOGGLE_KEY then
 		petalEnabled = not petalEnabled
-		if petalEnabled then lastPetalTPTime = 0 end
+		if petalEnabled then lastTPTime = 0 end
 		print(petalEnabled and "[Petal] ON" or "[Petal] OFF")
-	elseif input.KeyCode == INSPIRE_TOGGLE_KEY then
-		setInspireEnabled(not inspireEnabled)
+	elseif input.KeyCode == EXTRA_TOGGLE_KEY then
+		extraEnabled = not extraEnabled
+		if extraEnabled then lastExtraTPTime = 0 end
+		print(extraEnabled and "[Shower+DupedInspire] ON" or "[Shower+DupedInspire] OFF")
 	end
 end))
 
 table.insert(conns, LP.CharacterAdded:Connect(function()
-	petalBusy = false
-	lastPetalTPTime = 0
-	livePetalBuffs = {}
+	busy = false
+	lastTPTime = 0
+	lastExtraTPTime = 0
+	liveBuffs = {}
 	lastZoneInterval = TP_INTERVAL
 	pcall(function() RunService:UnbindFromRenderStep(CAM_BIND_NAME) end)
-	local cam = Workspace.CurrentCamera
-	if cam and cam.CameraType == Enum.CameraType.Scriptable then
-		cam.CameraType = Enum.CameraType.Custom
+	local c = Workspace.CurrentCamera
+	if c and c.CameraType == Enum.CameraType.Scriptable then
+		c.CameraType = Enum.CameraType.Custom
 	end
-	clearInspireHold()
-	lastInspireTP = 0
-	destroyAllWalls()
 end))
 
+-- ===============================
+-- CLEAN UNLOAD & API
+-- ===============================
 local function stopAll()
 	petalEnabled = false
-	petalBusy = false
-	inspireEnabled = false
+	extraEnabled = false
+	busy = false
 	for _, c in ipairs(conns) do
 		pcall(function() c:Disconnect() end)
 	end
@@ -1533,106 +792,58 @@ local function stopAll()
 		pcall(task.cancel, th)
 	end
 	table.clear(threads)
-	clearInspireHold()
-	destroyAllWalls()
 	pcall(function() RunService:UnbindFromRenderStep(CAM_BIND_NAME) end)
-	local cam = Workspace.CurrentCamera
-	if cam and cam.CameraType == Enum.CameraType.Scriptable then
-		cam.CameraType = Enum.CameraType.Custom
+	local c = Workspace.CurrentCamera
+	if c and c.CameraType == Enum.CameraType.Scriptable then
+		c.CameraType = Enum.CameraType.Custom
 	end
 	table.clear(trackedPetals)
-	table.clear(showerQueue)
-	table.clear(showerByPart)
-	table.clear(activeTokens)
-	getgenv().__petalInspireStop = nil
+	table.clear(trackedShowers)
+	table.clear(trackedInspires)
 	getgenv().__petalStop = nil
-	getgenv().__inspireShowerStop = nil
 	getgenv().PT = nil
-	getgenv().InspireShower = nil
-	print("[Unified] Petal + InspireShower STOPPED")
+	print("[Petal] v11.2 STOPPED")
 end
 
-getgenv().__petalInspireStop = stopAll
 getgenv().__petalStop = stopAll
-getgenv().__inspireShowerStop = stopAll
 
-local function printPetalStatus()
-	print("=== Unified: Petal v10.5 + InspireShower v3.3 ===")
-	print("  Petal Toggle: " .. PETAL_TOGGLE_KEY.Name .. " (" .. (petalEnabled and "ON" or "OFF") .. ") | Inspire Toggle: " .. INSPIRE_TOGGLE_KEY.Name .. " (" .. (inspireEnabled and "ON" or "OFF") .. ")")
-	print("  Cap: " .. BUFF_CAP .. " | Red urgent: <" .. RED_URGENT .. "s | Active: " .. countActivePetalBuffs() .. "/" .. BUFF_CAP)
-	print("  Bee Zone: X[" .. BEE_ZONE.minX .. ".." .. BEE_ZONE.maxX .. "] Z[" .. BEE_ZONE.minZ .. ".." .. BEE_ZONE.maxZ .. "] | Bees in zone: " .. tostring(beesInZone))
-	for i, z in ipairs(HEIGHT_ZONES) do
-		local xz = z.minX and string.format(" X[%.0f..%.0f] Z[%.0f..%.0f]", z.minX, z.maxX, z.minZ, z.maxZ) or ""
-		local intv = z.interval and (" int=" .. z.interval) or ""
-		local tp = z.tpMin and (" tp=" .. z.tpMin) or ""
-		print(string.format("    [%d] %-12s Y[%d..%d]%s%s%s", i, z.name or "?", z.min, z.max, tp, xz, intv))
-	end
-	print("=================================================")
+local function printStatus()
+	print("=== Petal TP v11.2 (Pepper Only + Instant Atlas Duped/Shower) ===")
+	print("  Petals [" .. tostring(PETAL_TOGGLE_KEY):match("%w+$") .. "]: " .. tostring(petalEnabled))
+	print("  Shower+DupedInspire [" .. tostring(EXTRA_TOGGLE_KEY):match("%w+$") .. "]: " .. tostring(extraEnabled))
+	print("  Cap: " .. BUFF_CAP .. " | Active: " .. countActiveBuffs() .. "/" .. BUFF_CAP .. " | Bees in zone: " .. tostring(beesInZone))
+	print("  DupedDropY=" .. DUPED_DROP_Y .. " | DupedMinAge=" .. DUPED_MIN_AGE .. "s | ExtraCD=" .. EXTRA_COOLDOWN .. "s | ExtraWait=" .. EXTRA_WAIT .. "s")
+	print("=================================================================")
 end
 
 getgenv().PT = {
-	Add = function(min, max) HEIGHT_ZONES[#HEIGHT_ZONES + 1] = { min = min, max = max } printPetalStatus() end,
-	Set = function(...) HEIGHT_ZONES = {} local a = { ... } for i = 1, #a, 2 do HEIGHT_ZONES[#HEIGHT_ZONES + 1] = { min = a[i], max = a[i + 1] } end printPetalStatus() end,
-	List = printPetalStatus,
-	Speed = function(t) TP_INTERVAL = t printPetalStatus() end,
-	Wait = function(t) PETAL_WAIT = t printPetalStatus() end,
-	Urgent = function(t) RED_URGENT = t printPetalStatus() end,
-	Refresh = function(t) REFRESH_THRESHOLD = t printPetalStatus() end,
-	Cap = function(t) BUFF_CAP = t printPetalStatus() end,
-	Key = function(k) local kc = resolveKeyCode(k) if kc then PETAL_TOGGLE_KEY = kc end printPetalStatus() end,
-	ZoneSpeed = function(i, t) if HEIGHT_ZONES[i] then HEIGHT_ZONES[i].interval = t end printPetalStatus() end,
-	Log = function(on) PETAL_LOGS = on == nil and not PETAL_LOGS or on end,
-	Debug = function(on) PETAL_DEBUG = on == nil and not PETAL_DEBUG or on print("Debug: " .. tostring(PETAL_DEBUG)) end,
-	Buffs = printPetalStatus,
+	List = printStatus,
+	Key = function(k) PETAL_TOGGLE_KEY = Enum.KeyCode[k:upper()] or PETAL_TOGGLE_KEY printStatus() end,
+	ExtraKey = function(k) EXTRA_TOGGLE_KEY = Enum.KeyCode[k:upper()] or EXTRA_TOGGLE_KEY printStatus() end,
+	Speed = function(t) TP_INTERVAL = t printStatus() end,
+	Wait = function(t) PETAL_WAIT = t printStatus() end,
+	ExtraWait = function(t) EXTRA_WAIT = t printStatus() end,
+	DupedDropY = function(y) DUPED_DROP_Y = y printStatus() end,
+	DupedMinAge = function(t) DUPED_MIN_AGE = t printStatus() end,
+	ShowerY = function(y) SHOWER_Y_OFFSET = y printStatus() end,
+	SetShower = function(on) COLLECT_SHOWER = on == true end,
+	SetDupedInspire = function(on) COLLECT_DUPED_INSP = on == true end,
+	ExtraRequireBees = function(on) EXTRA_REQUIRE_BEES = on == true end,
+	Urgent = function(t) RED_URGENT = t printStatus() end,
+	Refresh = function(t) REFRESH_THRESHOLD = t printStatus() end,
+	Cap = function(t) BUFF_CAP = t printStatus() end,
+	ZoneSpeed = function(i, t) if HEIGHT_ZONES[i] then HEIGHT_ZONES[i].interval = t end printStatus() end,
+	Log = function(on) LOGS = on == nil and not LOGS or on end,
+	Debug = function(on) DEBUG_LOGS = on == nil and not DEBUG_LOGS or on end,
+	Buffs = printStatus,
 	Stop = stopAll,
 	BeeZone = function(x1, z1, x2, z2)
 		BEE_ZONE.minX = math.min(x1, x2)
 		BEE_ZONE.maxX = math.max(x1, x2)
 		BEE_ZONE.minZ = math.min(z1, z2)
 		BEE_ZONE.maxZ = math.max(z1, z2)
-		printPetalStatus()
-	end,
-	BeeCheck = function()
-		print("Bees in zone: " .. tostring(areAllBeesInZone()))
-		local beesFolder = Workspace:FindFirstChild("Bees")
-		if beesFolder then
-			for _, bee in ipairs(beesFolder:GetChildren()) do
-				local pos = nil
-				if bee:IsA("Model") then
-					local pp = bee.PrimaryPart or bee:FindFirstChildWhichIsA("BasePart")
-					if pp then pos = pp.Position end
-				elseif bee:IsA("BasePart") then
-					pos = bee.Position
-				end
-				if pos then
-					local inZ = pos.X >= BEE_ZONE.minX and pos.X <= BEE_ZONE.maxX
-						and pos.Z >= BEE_ZONE.minZ and pos.Z <= BEE_ZONE.maxZ
-					print("  " .. bee:GetFullName() .. " X=" .. string.format("%.1f", pos.X) .. " Z=" .. string.format("%.1f", pos.Z) .. (inZ and " ✓" or " ✗ OUTSIDE"))
-				end
-			end
-		else
-			print("  No Bees folder found in Workspace")
-		end
+		printStatus()
 	end,
 }
 
-getgenv().InspireShower = {
-	SetBind = function(key)
-		local kc = resolveKeyCode(key)
-		if kc then
-			INSPIRE_TOGGLE_KEY = kc
-			ilog("BIND -> " .. kc.Name)
-			return kc
-		end
-		ilog("INVALID BIND:", tostring(key))
-		return nil
-	end,
-	GetBind = function() return INSPIRE_TOGGLE_KEY end,
-	Toggle = function() return setInspireEnabled(not inspireEnabled) end,
-	SetEnabled = setInspireEnabled,
-	IsEnabled = function() return inspireEnabled end,
-	Stop = stopAll,
-}
-
-printPetalStatus()
-print(string.format("[Unified] Ready | Petal=%s | Inspire=%s | PT.Stop() / InspireShower.Stop()", PETAL_TOGGLE_KEY.Name, INSPIRE_TOGGLE_KEY.Name))
+printStatus()
