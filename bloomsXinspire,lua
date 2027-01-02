@@ -18,7 +18,7 @@ end
 -- НАСТРОЙКИ
 -- ===============================
 local PETAL_TOGGLE_KEY    = Enum.KeyCode.G -- вкл/выкл петалы (только Pepper)
-local EXTRA_TOGGLE_KEY    = Enum.KeyCode.Z -- вкл/выкл Star Shower + Duped Inspire
+local EXTRA_TOGGLE_KEY    = Enum.KeyCode.C -- вкл/выкл Star Shower + Duped Inspire
 
 local TP_INTERVAL         = 1.5
 local PETAL_WAIT          = 0.11 -- макс. ожидание петала
